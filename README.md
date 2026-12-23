@@ -1,6 +1,6 @@
 # Witty Terminal Benchmarks
 
-Reproducible, cross-platform benchmark suite comparing **Witty** (`witty-terminal/witty`) against **Ghostty**, **Kitty**, and **Alacritty** on Linux (`ubuntu-26.04`) and macOS (`macos-15`).
+Reproducible, cross-platform benchmark suite comparing **Witty** (`witty-terminal/witty`) against **Ghostty**, **Kitty**, and **Alacritty** on Linux (`ubuntu-26.04`) and macOS (`macos-14`).
 
 ## Methodology
 
@@ -37,7 +37,7 @@ Every published result in this repository adheres to strict reproducibility rule
 - `generate_report.py`: Merges per-OS JSON artifacts into Schema `3.0.0` `results/latest.json` and renders `BENCHMARKS.md`.
 - `tests/`: Python `unittest` suite covering payload determinism, statistics, Schema `3.0.0` validation, report invariants, and mock adapter execution.
 - `.github/workflows/ci.yml`: Unit tests, syntax checks, Schema `3.0.0` smoke checks, and Action SHA pinning verification.
-- `.github/workflows/benchmark.yml`: Multi-OS CI benchmark workflow targeting `ubuntu-26.04` and `macos-15` (accepting `witty_repo` and `witty_ref` inputs).
+- `- `.github/workflows/benchmark.yml`: Multi-OS CI benchmark workflow targeting `ubuntu-26.04` and `macos-14` (accepting `witty_repo` and `witty_ref` inputs).
 
 ## Usage
 

@@ -266,6 +266,7 @@ class TerminalAdapter:
     terminal_id: str
     display_name: str
     binary_path: Path | None
+    raw_binary_path: Path | None = None
     bundle_or_prefix_path: Path | None = None
     tarball_path: Path | None = None
     version: str | None = None
@@ -368,16 +369,126 @@ def _macos_app_candidates(app_name: str, exe_name: str) -> list[Path]:
     ]
 
 
+_SHARED_SYSTEM_PREFIXES = frozenset(
+    {
+        Path("/"),
+        Path("/usr"),
+        Path("/usr/local"),
+        Path("/opt"),
+        Path("/opt/homebrew"),
+        Path("/home/linuxbrew/.linuxbrew"),
+    }
+)
+
+
 def _infer_bundle_or_prefix(binary_path: Path, explicit_prefix: Path | None) -> Path | None:
     if explicit_prefix is not None and explicit_prefix.exists():
         return explicit_prefix.resolve()
-    parts = binary_path.resolve().parts
+    resolved = binary_path.resolve()
+    parts = resolved.parts
     for idx, part in enumerate(parts):
         if part.endswith(".app"):
             return Path(*parts[: idx + 1])
-    if binary_path.parent.name == "bin":
-        return binary_path.parent.parent
+    if resolved.parent.name == "bin":
+        candidate = resolved.parent.parent
+        home_dir = Path.home().resolve()
+        if candidate not in _SHARED_SYSTEM_PREFIXES and candidate != home_dir:
+            return candidate
     return None
+
+
+def _dpkg_query_package(binary_path: Path) -> str | None:
+    if not shutil.which("dpkg-query") and not shutil.which("dpkg"):
+        return None
+    tool = shutil.which("dpkg-query") or "dpkg"
+    try:
+        res = subprocess.run(
+            [tool, "-S", str(binary_path)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            # Also try the non-resolved symlink path (e.g. /usr/bin/alacritty)
+            return None
+        first = res.stdout.strip().splitlines()[0]
+        if ":" in first:
+            return first.split(":", 1)[0].split(",", 1)[0].strip()
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        return None
+    return None
+
+
+def _dpkg_list_files(package_name: str) -> list[Path]:
+    tool = shutil.which("dpkg-query") or shutil.which("dpkg")
+    if not tool:
+        return []
+    try:
+        res = subprocess.run(
+            [tool, "-L", package_name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+        paths: list[Path] = []
+        for line in res.stdout.splitlines():
+            p = Path(line.strip())
+            if p.is_file() and not p.is_symlink():
+                paths.append(p)
+        return paths
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+
+def measure_linux_system_package(
+    binary_path: Path,
+    terminal_id: str,
+    *,
+    raw_binary_path: Path | None = None,
+    dpkg_query_fn: Any = None,
+    dpkg_list_fn: Any = None,
+) -> dict[str, Any] | None:
+    """Measure only the terminal's own files in a shared Linux system prefix."""
+    q_fn = dpkg_query_fn or _dpkg_query_package
+    l_fn = dpkg_list_fn or _dpkg_list_files
+
+    pkg_name = q_fn(binary_path)
+    if pkg_name is None and raw_binary_path is not None and raw_binary_path != binary_path:
+        pkg_name = q_fn(raw_binary_path)
+
+    candidate_paths: list[Path] = [binary_path]
+    source = "binary_and_subdirs"
+    if pkg_name:
+        pkg_files = l_fn(pkg_name)
+        if pkg_files:
+            candidate_paths.extend(pkg_files)
+            source = f"dpkg:{pkg_name}"
+
+    prefixes: list[Path] = []
+    for candidate_bin in (binary_path, raw_binary_path):
+        if candidate_bin is not None and candidate_bin.parent.name == "bin":
+            prefixes.append(candidate_bin.parent.parent)
+    for sys_prefix in prefixes:
+        for sub in ("lib", "share"):
+            d = sys_prefix / sub / terminal_id
+            if d.is_dir():
+                candidate_paths.append(d)
+
+    if len(candidate_paths) <= 1 and source == "binary_and_subdirs":
+        return None
+
+    measured = bench.measure_package_files(candidate_paths)
+    return {
+        "source": source,
+        "package": pkg_name,
+        "size_bytes": measured["size_bytes"],
+        "size_mib": measured["size_mib"],
+        "file_count": measured["file_count"],
+    }
 
 
 def _read_version(binary_path: Path, terminal_id: str) -> str | None:
@@ -424,8 +535,10 @@ def discover_terminal(
     display_name = display_names[terminal_id]
 
     resolved: Path | None = None
+    raw_path: Path | None = None
     if explicit_bin is not None:
         if explicit_bin.is_file() and os.access(explicit_bin, os.X_OK):
+            raw_path = explicit_bin
             resolved = explicit_bin.resolve()
         else:
             return TerminalAdapter(
@@ -439,15 +552,18 @@ def discover_terminal(
         env_var = f"{terminal_id.upper()}_BIN"
         env_val = os.environ.get(env_var, "").strip()
         if env_val and Path(env_val).is_file() and os.access(env_val, os.X_OK):
-            resolved = Path(env_val).resolve()
+            raw_path = Path(env_val)
+            resolved = raw_path.resolve()
         if resolved is None:
             found = resolver(terminal_id)
             if found:
-                resolved = Path(found).resolve()
+                raw_path = Path(found)
+                resolved = raw_path.resolve()
         if resolved is None and plat == "darwin":
             app_name, exe_name = app_names[terminal_id]
             for cand in _macos_app_candidates(app_name, exe_name):
                 if cand.is_file() and os.access(cand, os.X_OK):
+                    raw_path = cand
                     resolved = cand.resolve()
                     break
 
@@ -466,6 +582,7 @@ def discover_terminal(
         terminal_id=terminal_id,
         display_name=display_name,
         binary_path=resolved,
+        raw_binary_path=raw_path,
         bundle_or_prefix_path=bundle_or_prefix,
         tarball_path=tarball_path.resolve() if tarball_path and tarball_path.exists() else None,
         version=version,
@@ -502,7 +619,7 @@ def _prepare_clock_helper(work_dir: Path) -> list[str]:
 
 
 def measure_terminal_size(adapter: TerminalAdapter) -> dict[str, Any]:
-    """Measure binary, bundle/prefix, and tarball sizes for a terminal."""
+    """Measure binary, bundle/prefix (or Linux package footprint), and tarball sizes."""
     assert adapter.binary_path is not None
     bin_art = bench.measure_artifact(adapter.binary_path)
     prefix_art = (
@@ -510,18 +627,45 @@ def measure_terminal_size(adapter: TerminalAdapter) -> dict[str, Any]:
         if adapter.bundle_or_prefix_path is not None
         else None
     )
+    pkg_art = (
+        measure_linux_system_package(
+            adapter.binary_path,
+            adapter.terminal_id,
+            raw_binary_path=adapter.raw_binary_path,
+        )
+        if prefix_art is None and sys.platform.startswith("linux")
+        else None
+    )
     tar_art = (
         bench.measure_artifact(adapter.tarball_path)
         if adapter.tarball_path is not None
         else None
     )
+
+    bundle_bytes = (
+        prefix_art["size_bytes"]
+        if prefix_art
+        else (pkg_art["size_bytes"] if pkg_art else None)
+    )
+    bundle_mib = (
+        prefix_art["size_mib"]
+        if prefix_art
+        else (pkg_art["size_mib"] if pkg_art else None)
+    )
+    bundle_source = (
+        "bundle_or_prefix"
+        if prefix_art
+        else (pkg_art["source"] if pkg_art else None)
+    )
+
     return {
         "binary_bytes": bin_art["size_bytes"],
         "binary_mib": bin_art["size_mib"],
         "binary_sha256": bin_art["sha256"],
         "bundle_or_prefix_path": str(adapter.bundle_or_prefix_path) if adapter.bundle_or_prefix_path else None,
-        "bundle_or_prefix_bytes": prefix_art["size_bytes"] if prefix_art else None,
-        "bundle_or_prefix_mib": prefix_art["size_mib"] if prefix_art else None,
+        "bundle_or_prefix_source": bundle_source,
+        "bundle_or_prefix_bytes": bundle_bytes,
+        "bundle_or_prefix_mib": bundle_mib,
         "tarball_path": str(adapter.tarball_path) if adapter.tarball_path else None,
         "tarball_bytes": tar_art["size_bytes"] if tar_art else None,
         "tarball_mib": tar_art["size_mib"] if tar_art else None,

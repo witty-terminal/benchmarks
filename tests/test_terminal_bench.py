@@ -105,6 +105,51 @@ class AdapterDiscoveryAndCommandTests(unittest.TestCase):
             self.assertEqual(adapter.binary_path, exe.resolve())
             self.assertEqual(adapter.bundle_or_prefix_path, (Path(tmp) / "Witty.app").resolve())
 
+    def test_shared_system_prefix_is_never_walked_as_bundle_prefix(self):
+        self.assertIsNone(tb._infer_bundle_or_prefix(Path("/usr/bin/ghostty"), None))
+        self.assertIsNone(tb._infer_bundle_or_prefix(Path("/usr/local/bin/kitty"), None))
+        self.assertIsNone(tb._infer_bundle_or_prefix(Path("/opt/homebrew/bin/alacritty"), None))
+
+    def test_linux_system_package_size_counts_only_package_files_and_subdirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            usr_bin = root / "usr" / "bin"
+            usr_lib_kitty = root / "usr" / "lib" / "kitty"
+            usr_share_other = root / "usr" / "share" / "unrelated-huge-pkg"
+            usr_bin.mkdir(parents=True)
+            usr_lib_kitty.mkdir(parents=True)
+            usr_share_other.mkdir(parents=True)
+
+            kitty_bin = usr_bin / "kitty"
+            kitty_bin.write_bytes(b"A" * 1000)
+            kitty_so = usr_lib_kitty / "fast_data_types.so"
+            kitty_so.write_bytes(b"B" * 5000)
+            (usr_share_other / "huge.bin").write_bytes(b"Z" * 50000)
+
+            res = tb.measure_linux_system_package(
+                kitty_bin,
+                "kitty",
+                dpkg_query_fn=lambda _p: "kitty",
+                dpkg_list_fn=lambda _pkg: [kitty_bin, kitty_so],
+            )
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res["source"], "dpkg:kitty")
+            self.assertEqual(res["size_bytes"], 6000)
+            self.assertEqual(res["file_count"], 2)
+
+            # Fallback without dpkg still excludes unrelated directories under /usr.
+            res_fallback = tb.measure_linux_system_package(
+                kitty_bin,
+                "kitty",
+                dpkg_query_fn=lambda _p: None,
+                dpkg_list_fn=lambda _pkg: [],
+            )
+            self.assertIsNotNone(res_fallback)
+            assert res_fallback is not None
+            self.assertEqual(res_fallback["source"], "binary_and_subdirs")
+            self.assertEqual(res_fallback["size_bytes"], 6000)
+
     def test_build_launch_cmd_handles_linux_and_macos_quirks(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

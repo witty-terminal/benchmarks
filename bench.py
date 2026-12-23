@@ -869,6 +869,36 @@ def measure_artifact(path: Path) -> dict[str, Any]:
     }
 
 
+def measure_package_files(paths: list[Path]) -> dict[str, Any]:
+    """Measure deduplicated total bytes across a list of files and package directories."""
+    seen: set[Path] = set()
+    total = 0
+    file_count = 0
+    for raw in paths:
+        p = raw.resolve()
+        if not p.exists():
+            continue
+        if p.is_file() and not p.is_symlink():
+            if p not in seen:
+                seen.add(p)
+                total += p.stat().st_size
+                file_count += 1
+        elif p.is_dir():
+            for item in p.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    ri = item.resolve()
+                    if ri not in seen:
+                        seen.add(ri)
+                        total += item.stat().st_size
+                        file_count += 1
+    return {
+        "kind": "package_files",
+        "size_bytes": total,
+        "size_mib": round(total / (1024 * 1024), 3),
+        "file_count": file_count,
+    }
+
+
 def _probe_cmd_version(cmd: list[str], timeout: float = 5.0) -> str | None:
     if shutil.which(cmd[0]) is None:
         return None
