@@ -1,0 +1,327 @@
+name: Terminal Benchmarks
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.event.inputs.witty_repo || github.event.client_payload.witty_repo || 'witty-terminal/witty' }}-${{ github.event.inputs.witty_ref || github.event.client_payload.witty_ref || 'master' }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      witty_repo:
+        description: "Witty repository to benchmark (owner/repo)"
+        required: false
+        default: "witty-terminal/witty"
+        type: string
+      witty_ref:
+        description: "Witty branch, tag, or commit SHA to benchmark"
+        required: false
+        default: "master"
+        type: string
+      runs:
+        description: "Warm startup runs (>= 10 recommended)"
+        required: false
+        default: "10"
+        type: string
+      vt_runs:
+        description: "VT throughput measured runs per workload"
+        required: false
+        default: "5"
+        type: string
+      payload_scale:
+        description: "VT payload size scale factor (1.0 = full 20M/10M/5M/5M)"
+        required: false
+        default: "1.0"
+        type: string
+  schedule:
+    - cron: "0 6 * * 1"
+  repository_dispatch:
+    types: [new-release, run-benchmarks]
+
+jobs:
+  linux:
+    name: Linux Benchmarks (ubuntu-26.04 + Xvfb)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      VFLAGS: -cc clang -nocache
+      V_C_ERROR_BUG_REPORT_DISABLED: "1"
+      WITTY_BACKEND: c
+      WITTY_BUILD_VERBOSE: "1"
+    steps:
+      - name: Checkout benchmarks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: benchmarks
+          persist-credentials: false
+
+      - name: Resolve target witty repo and ref
+        id: target
+        env:
+          INPUT_REPO: ${{ github.event.inputs.witty_repo || github.event.client_payload.witty_repo || '' }}
+          INPUT_REF: ${{ github.event.inputs.witty_ref || github.event.client_payload.witty_ref || '' }}
+        run: |
+          repo="${INPUT_REPO:-witty-terminal/witty}"
+          ref="${INPUT_REF:-master}"
+          echo "witty_repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "witty_ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout witty (${{ steps.target.outputs.witty_repo }}@${{ steps.target.outputs.witty_ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ steps.target.outputs.witty_repo }}
+          ref: ${{ steps.target.outputs.witty_ref }}
+          path: witty
+          persist-credentials: false
+
+      - name: Record witty commit SHA
+        id: witty_meta
+        run: |
+          sha=$(git -C witty rev-parse --short HEAD)
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Install build deps, Xvfb, Kitty, and Alacritty
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
+            clang pkg-config gettext curl ca-certificates \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libonig-dev libglib2.0-dev \
+            libxml2-dev libpng-dev zlib1g-dev libbz2-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libwayland-dev wayland-protocols \
+            libegl-dev libgl-dev libgl1-mesa-dri mesa-utils fonts-dejavu-core \
+            dbus-daemon xvfb kitty alacritty
+
+      - name: Install Ghostty 1.4.0 (ubuntu-26.04)
+        run: |
+          set -euo pipefail
+          case "$(dpkg --print-architecture)" in
+            amd64)
+              asset="ghostty_1.4.0-0.ppa2_amd64_26.04.deb"
+              digest="2d70bf419494362dffb6463d8ff3ab76c3fd1b0e247ea9b0b0aeda5c2fa4c681"
+              ;;
+            arm64)
+              asset="ghostty_1.4.0-0.ppa2_arm64_26.04.deb"
+              digest="17c15d4ab6b0d46a84d333609038d1aca59d60a6196027e165f8f66764979922"
+              ;;
+            *)
+              echo "Unsupported architecture: $(dpkg --print-architecture)" >&2
+              exit 2
+              ;;
+          esac
+          tmp_deb=$(mktemp -d)
+          trap 'rm -rf "$tmp_deb"' EXIT
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$tmp_deb/$asset" \
+            "https://github.com/mkasberg/ghostty-ubuntu/releases/download/1.4.0-0-ppa2/$asset"
+          printf '%s  %s\n' "$digest" "$tmp_deb/$asset" | sha256sum --check
+          sudo apt-get install -y --no-install-recommends "$tmp_deb/$asset"
+          ghostty --version
+
+      - name: Install V and UI for witty
+        working-directory: witty
+        run: |
+          bash .github/scripts/install-v.sh
+          bash .github/scripts/install-ui.sh
+
+      - name: Build Witty and witty-bench (ReleaseFast)
+        working-directory: witty
+        run: |
+          bash .github/scripts/ci-build.sh install --system \
+            -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          tar -czf "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" witty
+          "$RUNNER_TEMP/witty/bin/witty" --version
+
+      - name: Run sequential Linux terminal benchmarks under Xvfb + D-Bus
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GSETTINGS_BACKEND: memory
+          XDG_SESSION_TYPE: x11
+          RUNS: ${{ github.event.inputs.runs || '10' }}
+          VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
+          PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
+        run: |
+          mkdir -p results
+          xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" dbus-run-session -- \
+            python3 benchmarks/terminal_bench.py \
+              --runs "$RUNS" \
+              --cold-runs 1 \
+              --warmup 1 \
+              --vt-runs "$VT_RUNS" \
+              --vt-warmup 1 \
+              --payload-scale "$PAYLOAD_SCALE" \
+              --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
+              --witty-prefix "$RUNNER_TEMP/witty" \
+              --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
+              --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
+              --witty-repo "${{ steps.target.outputs.witty_repo }}" \
+              --witty-ref "${{ steps.target.outputs.witty_ref }}" \
+              --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+              --output results/linux.json \
+              --md-out results/linux.md \
+              --csv-out results/linux.csv
+          cat results/linux.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux benchmark artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-benchmark-results
+          path: |
+            results/linux.json
+            results/linux.md
+            results/linux.csv
+          if-no-files-found: error
+
+  macos:
+    name: macOS Benchmarks (macos-15 Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      VFLAGS: -cc clang -nocache
+      V_C_ERROR_BUG_REPORT_DISABLED: "1"
+      V_MACOS_V3_NO_FALLBACK: "1"
+      WITTY_BUILD_VERBOSE: "1"
+    steps:
+      - name: Checkout benchmarks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: benchmarks
+          persist-credentials: false
+
+      - name: Resolve target witty repo and ref
+        id: target
+        env:
+          INPUT_REPO: ${{ github.event.inputs.witty_repo || github.event.client_payload.witty_repo || '' }}
+          INPUT_REF: ${{ github.event.inputs.witty_ref || github.event.client_payload.witty_ref || '' }}
+        run: |
+          repo="${INPUT_REPO:-witty-terminal/witty}"
+          ref="${INPUT_REF:-master}"
+          echo "witty_repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "witty_ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout witty (${{ steps.target.outputs.witty_repo }}@${{ steps.target.outputs.witty_ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ steps.target.outputs.witty_repo }}
+          ref: ${{ steps.target.outputs.witty_ref }}
+          path: witty
+          persist-credentials: false
+
+      - name: Record witty commit SHA
+        id: witty_meta
+        run: |
+          sha=$(git -C witty rev-parse --short HEAD)
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Install Witty build deps and competitor terminals
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+        run: |
+          brew install freetype harfbuzz fontconfig oniguruma pkg-config gettext
+          for cask in ghostty kitty alacritty; do
+            brew install --cask --no-quarantine "$cask" || echo "warning: $cask cask install failed; will record skipped"
+          done
+
+      - name: Install Metal toolchain
+        run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Install V and UI for witty
+        working-directory: witty
+        run: |
+          bash .github/scripts/install-v.sh
+          bash .github/scripts/install-ui.sh
+
+      - name: Build Witty.app and witty-bench (ReleaseFast)
+        working-directory: witty
+        run: |
+          bash .github/scripts/ci-build.sh install \
+            -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true \
+            -Demit-xcframework=false -Demit-macos-app=true -Demit-docs=false
+          tar -czf "$RUNNER_TEMP/witty-macos-arm64.tar.gz" -C "$RUNNER_TEMP" witty
+          "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" --version
+
+      - name: Run sequential macOS terminal benchmarks
+        env:
+          RUNS: ${{ github.event.inputs.runs || '10' }}
+          VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
+          PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
+        run: |
+          mkdir -p results
+          python3 benchmarks/terminal_bench.py \
+            --runs "$RUNS" \
+            --cold-runs 1 \
+            --warmup 1 \
+            --vt-runs "$VT_RUNS" \
+            --vt-warmup 1 \
+            --payload-scale "$PAYLOAD_SCALE" \
+            --witty-bin "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" \
+            --witty-prefix "$RUNNER_TEMP/witty/Witty.app" \
+            --witty-tarball "$RUNNER_TEMP/witty-macos-arm64.tar.gz" \
+            --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
+            --witty-repo "${{ steps.target.outputs.witty_repo }}" \
+            --witty-ref "${{ steps.target.outputs.witty_ref }}" \
+            --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+            --output results/macos.json \
+            --md-out results/macos.md \
+            --csv-out results/macos.csv
+          cat results/macos.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS benchmark artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-benchmark-results
+          path: |
+            results/macos.json
+            results/macos.md
+            results/macos.csv
+          if-no-files-found: error
+
+  report:
+    name: Consolidate Multi-OS Benchmark Report
+    needs: [linux, macos]
+    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.macos.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout benchmarks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: benchmarks
+          persist-credentials: false
+
+      - name: Download Linux results
+        if: needs.linux.result == 'success'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: linux-benchmark-results
+          path: downloaded
+
+      - name: Download macOS results
+        if: needs.macos.result == 'success'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: macos-benchmark-results
+          path: downloaded
+
+      - name: Merge Linux and macOS artifacts into Schema 3.0.0 report
+        run: |
+          mkdir -p out
+          python3 benchmarks/generate_report.py \
+            --linux downloaded/linux.json \
+            --macos downloaded/macos.json \
+            --output out/latest.json \
+            --md-out out/BENCHMARKS.md \
+            --csv-out out/latest.csv
+          cat out/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload consolidated benchmark artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: consolidated-benchmark-results
+          path: |
+            out/latest.json
+            out/latest.csv
+            out/BENCHMARKS.md
+          if-no-files-found: error

@@ -1,0 +1,80 @@
+name: CI
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-harness:
+    name: Python Unit Tests & Harness Verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout benchmarks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Bytecode compile, unit tests, and report check
+        run: |
+          python3 -m py_compile bench.py vte_bench.py terminal_bench.py generate_report.py \
+            tests/test_bench.py tests/test_vte_bench.py tests/test_terminal_bench.py tests/test_generate_report.py
+          python3 -m unittest discover -s tests -v
+          python3 generate_report.py --check
+
+      - name: Verify Action SHA pinning and zero em-dashes
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          sha_re = re.compile(r"^\s*-?\s*uses:\s+[^@\s]+@([0-9a-f]{40})\b")
+          uses_line_re = re.compile(r"^\s*-?\s*uses:\s+")
+          for wf in Path(".github/workflows").glob("*.yml"):
+              for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
+                  if uses_line_re.match(line):
+                      if not sha_re.match(line):
+                          raise SystemExit(f"Unpinned action in {wf}:{lineno}: {line}")
+
+          for path in Path(".").rglob("*"):
+              if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
+                  continue
+              if path.suffix in (".py", ".md", ".yml", ".yaml", ".txt"):
+                  if "\u2014" in path.read_text(encoding="utf-8"):
+                      raise SystemExit(f"Em-dash found in {path}")
+          print("All workflow actions are 40-char SHA pinned and zero em-dashes found.")
+          PY
+
+      - name: Smoke test bench.py, vte_bench.py, and terminal_bench.py
+        run: |
+          python3 bench.py /bin/true --runs 3 --cold-runs 1 --warmup 1 --rss-runs 1 \
+            --label ci-smoke --output /tmp/ci-bench-smoke.json --md-out /tmp/ci-bench-smoke.md
+          python3 vte_bench.py --scale 0.002 --out-dir /tmp/ci-payloads --output /tmp/ci-vte-smoke.json
+          python3 terminal_bench.py --probe-only --payload-scale 0.002 \
+            --output /tmp/ci-term-probe.json --md-out /tmp/ci-term-probe.md --csv-out /tmp/ci-term-probe.csv
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          b = json.loads(Path("/tmp/ci-bench-smoke.json").read_text(encoding="utf-8"))
+          assert b["schema_version"] == "3.0.0"
+          assert b["startup_warm"]["n"] == 3
+          assert b["startup_cold"]["n"] == 1
+
+          t = json.loads(Path("/tmp/ci-term-probe.json").read_text(encoding="utf-8"))
+          assert t["schema_version"] == "3.0.0"
+          assert "linux" in t["platforms"]
+          assert "macos" in t["platforms"]
+          assert Path("/tmp/ci-term-probe.md").is_file()
+          assert Path("/tmp/ci-term-probe.csv").is_file()
+          print("Schema 3.0.0 smoke checks passed.")
+          PY
