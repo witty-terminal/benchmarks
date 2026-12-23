@@ -174,8 +174,8 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS Benchmarks (macos-14 Apple Silicon)
-    runs-on: macos-14
+    name: macOS Benchmarks (macos-15 Apple Silicon)
+    runs-on: macos-15
     timeout-minutes: 120
     env:
       VFLAGS: -cc clang -nocache

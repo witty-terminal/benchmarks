@@ -151,7 +151,7 @@ class ReportMergeAndValidationTests(unittest.TestCase):
 
         md = gr.render_benchmarks_markdown(merged)
         self.assertIn("Platform: Linux (`ubuntu-26.04`)", md)
-        self.assertIn("Platform: macOS (`macos-14`)", md)
+        self.assertIn("Platform: macOS (`macos-15`)", md)
         self.assertIn("42.125", md)
         self.assertIn("skipped", md)
         self.assertIn("llvmpipe", md)
