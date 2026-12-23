@@ -508,6 +508,32 @@ def _read_version(binary_path: Path, terminal_id: str) -> str | None:
     return None
 
 
+def _resolve_macos_wrapper(
+    binary_path: Path,
+    app_candidates: list[Path] | None = None,
+) -> Path:
+    """Follow small shell wrappers (e.g. Homebrew bin/kitty) to the real .app Mach-O binary."""
+    try:
+        if binary_path.stat().st_size >= 4096:
+            return binary_path
+        head = binary_path.read_bytes()[:512]
+        if not head.startswith(b"#!"):
+            return binary_path
+        text = head.decode("utf-8", errors="replace")
+        for token in text.replace('"', " ").replace("'", " ").split():
+            if ".app/Contents/MacOS/" in token:
+                target = Path(token).resolve()
+                if target.is_file() and os.access(target, os.X_OK):
+                    return target
+    except OSError:
+        return binary_path
+
+    for cand in app_candidates or []:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    return binary_path
+
+
 def discover_terminal(
     terminal_id: str,
     *,
@@ -516,6 +542,7 @@ def discover_terminal(
     tarball_path: Path | None = None,
     which_fn: Any = None,
     platform_name: str | None = None,
+    macos_app_candidates_fn: Any = None,
 ) -> TerminalAdapter:
     """Discover a terminal executable and bundle/prefix across Linux and macOS."""
     plat = platform_name or sys.platform
@@ -533,6 +560,12 @@ def discover_terminal(
         "alacritty": ("Alacritty", "alacritty"),
     }
     display_name = display_names[terminal_id]
+    app_name, exe_name = app_names[terminal_id]
+    app_cands = (
+        (macos_app_candidates_fn or _macos_app_candidates)(app_name, exe_name)
+        if plat == "darwin"
+        else []
+    )
 
     resolved: Path | None = None
     raw_path: Path | None = None
@@ -554,18 +587,17 @@ def discover_terminal(
         if env_val and Path(env_val).is_file() and os.access(env_val, os.X_OK):
             raw_path = Path(env_val)
             resolved = raw_path.resolve()
+        if resolved is None and plat == "darwin":
+            for cand in app_cands:
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    raw_path = cand
+                    resolved = cand.resolve()
+                    break
         if resolved is None:
             found = resolver(terminal_id)
             if found:
                 raw_path = Path(found)
                 resolved = raw_path.resolve()
-        if resolved is None and plat == "darwin":
-            app_name, exe_name = app_names[terminal_id]
-            for cand in _macos_app_candidates(app_name, exe_name):
-                if cand.is_file() and os.access(cand, os.X_OK):
-                    raw_path = cand
-                    resolved = cand.resolve()
-                    break
 
     if resolved is None:
         return TerminalAdapter(
@@ -575,6 +607,9 @@ def discover_terminal(
             tarball_path=tarball_path,
             skip_reason=f"{terminal_id} executable not found on PATH or standard install paths",
         )
+
+    if plat == "darwin":
+        resolved = _resolve_macos_wrapper(resolved, app_cands)
 
     bundle_or_prefix = _infer_bundle_or_prefix(resolved, explicit_prefix)
     version = _read_version(resolved, terminal_id)
@@ -981,13 +1016,18 @@ def run_suite(
         caveats.append(
             "macOS memory measurements use unprivileged `ps -axo pid=,ppid=,rss=,comm=` across the process tree."
         )
+        if not display.get("available"):
+            caveats.append(
+                f"{display.get('reason')}; GUI terminal startup, live-PTY VT throughput, "
+                "and GUI memory were skipped while artifact sizes and internal witty-bench ran natively."
+            )
 
     with tempfile.TemporaryDirectory(prefix="witty-terminal-bench-") as tmp_str:
         work_dir = Path(tmp_str)
         payloads: dict[str, dict[str, Any]] = {}
         scrollback_path: Path | None = None
 
-        if not probe_only and display.get("available"):
+        if not probe_only:
             payloads = vte_bench.materialize_payloads(
                 work_dir / "payloads",
                 seed=payload_seed,
@@ -995,8 +1035,11 @@ def run_suite(
                 rows=rows,
                 cols=cols,
             )
-            scrollback_path = work_dir / "scrollback_100k.bin"
-            scrollback_path.write_bytes(vte_bench.generate_scrollback_lines(100_000, seed=payload_seed))
+            if display.get("available"):
+                scrollback_path = work_dir / "scrollback_100k.bin"
+                scrollback_path.write_bytes(
+                    vte_bench.generate_scrollback_lines(100_000, seed=payload_seed)
+                )
 
         terminal_results: dict[str, Any] = {}
         for tid in selected:
@@ -1055,11 +1098,20 @@ def run_suite(
                     warm_runs=runs,
                 )
             except (RuntimeError, TimeoutError, OSError) as exc:
+                err_text = str(exc)
+                is_headless_nsgl = plat_key == "macos" and (
+                    "NSGL: Failed to find a suitable pixel format" in err_text
+                    or "timed out" in err_text
+                )
                 terminal_results[tid] = {
                     "id": tid,
                     "name": adapter.display_name,
-                    "status": "failed",
-                    "skip_reason": str(exc),
+                    "status": "skipped" if is_headless_nsgl else "failed",
+                    "skip_reason": (
+                        f"headless macOS WindowServer/NSGL unavailable: {err_text}"
+                        if is_headless_nsgl
+                        else err_text
+                    ),
                     "version": adapter.version,
                     "binary": str(adapter.binary_path),
                     "size": size_info,

@@ -105,6 +105,29 @@ class AdapterDiscoveryAndCommandTests(unittest.TestCase):
             self.assertEqual(adapter.binary_path, exe.resolve())
             self.assertEqual(adapter.bundle_or_prefix_path, (Path(tmp) / "Witty.app").resolve())
 
+    def test_macos_wrapper_script_resolves_to_real_app_macho_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            app_exe = tmp_dir / "kitty.app" / "Contents" / "MacOS" / "kitty"
+            app_exe.parent.mkdir(parents=True)
+            app_exe.write_bytes(b"#!/bin/sh\necho kitty 0.45.0\n" + b"X" * 4096)
+            app_exe.chmod(0o755)
+
+            shim = tmp_dir / "kitty-shim"
+            shim.write_text(f'#!/bin/sh\nexec "{app_exe}" "$@"\n', encoding="utf-8")
+            shim.chmod(0o755)
+
+            adapter = tb.discover_terminal(
+                "kitty",
+                which_fn=lambda name: str(shim) if name == "kitty" else None,
+                platform_name="darwin",
+                macos_app_candidates_fn=lambda _a, _e: [app_exe],
+            )
+            self.assertEqual(adapter.binary_path, app_exe.resolve())
+            self.assertEqual(adapter.bundle_or_prefix_path, (tmp_dir / "kitty.app").resolve())
+            sz = tb.measure_terminal_size(adapter)
+            self.assertGreater(sz["binary_bytes"], 4096)
+
     def test_shared_system_prefix_is_never_walked_as_bundle_prefix(self):
         self.assertIsNone(tb._infer_bundle_or_prefix(Path("/usr/bin/ghostty"), None))
         self.assertIsNone(tb._infer_bundle_or_prefix(Path("/usr/local/bin/kitty"), None))
@@ -216,6 +239,73 @@ class MockPtyExecutionTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], "3.0.0")
         for plat_key in ("linux", "macos"):
             self.assertIn(plat_key, report["platforms"])
+
+    def test_headless_darwin_skips_gui_while_measuring_size_and_witty_bench(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            app_exe = tmp_dir / "Witty.app" / "Contents" / "MacOS" / "witty"
+            app_exe.parent.mkdir(parents=True)
+            app_exe.write_bytes(b"#!/bin/sh\necho Witty 1.3.0\n" + b"W" * 5000)
+            app_exe.chmod(0o755)
+
+            wb = tmp_dir / "witty-bench"
+            wb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            wb.chmod(0o755)
+
+            headless_disp = {
+                "available": False,
+                "kind": "headless_background",
+                "manager": "Background",
+                "gl_renderer": None,
+                "software_gl": False,
+                "reason": "headless macOS CI runner lacks Aqua WindowServer/NSGL display session (launchctl managername=Background)",
+            }
+            fake_env = {
+                "timestamp_utc": "2026-12-23T00:00:00+00:00",
+                "hostname": "mac-runner",
+                "os": "Darwin",
+                "os_release": "24.0.0",
+                "kernel": "Darwin 24.0.0",
+                "platform": "macOS-15-arm64",
+                "arch": "arm64",
+                "cpu_model": "Apple M1",
+                "cpu_count": 3,
+                "ram_total_bytes": 7 * 1024**3,
+                "ram_total_mib": 7168.0,
+                "python": "3.13.0",
+                "gnu_time_present": False,
+                "display": headless_disp,
+                "build_flags": [],
+                "sample_sizes": {},
+            }
+            with (
+                mock.patch.object(tb, "_platform_key", return_value="macos"),
+                mock.patch.object(tb.bench, "collect_environment", return_value=fake_env),
+            ):
+                report = tb.run_suite(
+                    terminals=["witty"],
+                    runs=1,
+                    cold_runs=1,
+                    warmup_runs=0,
+                    vt_runs=1,
+                    vt_warmup=0,
+                    payload_scale=0.001,
+                    witty_bin=app_exe,
+                    witty_prefix=tmp_dir / "Witty.app",
+                    witty_bench_bin=wb,
+                )
+
+            gr.validate_schema_v3(report)
+            mac_plat = report["platforms"]["macos"]
+            self.assertEqual(mac_plat["status"], "ok")
+            witty_entry = mac_plat["terminals"]["witty"]
+            self.assertEqual(witty_entry["status"], "skipped")
+            self.assertIn("launchctl managername=Background", witty_entry["skip_reason"])
+            self.assertGreater(witty_entry["size"]["binary_bytes"], 5000)
+            self.assertEqual(mac_plat["witty_internal_bench"]["status"], "ok")
+            self.assertIn("terminal-stream:dense_ascii", mac_plat["witty_internal_bench"]["benchmarks"])
 
 
 if __name__ == "__main__":

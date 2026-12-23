@@ -110,6 +110,17 @@ class DisplayAndCacheTests(unittest.TestCase):
         nodisp = bench.detect_display({})
         self.assertFalse(nodisp["available"])
 
+    def test_detect_display_darwin_aqua_vs_background(self):
+        aqua = bench.detect_display({}, platform_name="Darwin", darwin_manager_fn=lambda: "Aqua")
+        self.assertTrue(aqua["available"])
+        self.assertEqual(aqua["kind"], "cocoa_metal")
+        self.assertEqual(aqua["manager"], "Aqua")
+
+        bg = bench.detect_display({}, platform_name="Darwin", darwin_manager_fn=lambda: "Background")
+        self.assertFalse(bg["available"])
+        self.assertEqual(bg["kind"], "headless_background")
+        self.assertIn("launchctl managername=Background", bg["reason"])
+
     def test_cli_emits_schema_v3(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

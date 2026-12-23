@@ -932,10 +932,32 @@ def _probe_gl_renderer(env: dict[str, str]) -> str | None:
     return None
 
 
-def detect_display(env: dict[str, str] | None = None) -> dict[str, Any]:
+def _detect_darwin_window_manager() -> str | None:
+    if not shutil.which("launchctl"):
+        return None
+    try:
+        res = subprocess.run(
+            ["launchctl", "managername"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = (res.stdout or "").strip()
+        return out or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def detect_display(
+    env: dict[str, str] | None = None,
+    *,
+    platform_name: str | None = None,
+    darwin_manager_fn: Any = None,
+) -> dict[str, Any]:
     """Detect whether a GUI display server is available on the current OS."""
     environ = env if env is not None else dict(os.environ)
-    sysname = platform.system().lower()
+    sysname = (platform_name or platform.system()).lower()
     if sysname == "linux":
         wayland = environ.get("WAYLAND_DISPLAY", "").strip()
         x11 = environ.get("DISPLAY", "").strip()
@@ -981,9 +1003,25 @@ def detect_display(env: dict[str, str] | None = None) -> dict[str, Any]:
             "reason": "neither DISPLAY nor WAYLAND_DISPLAY is set",
         }
     if sysname == "darwin":
+        mgr_fn = darwin_manager_fn or _detect_darwin_window_manager
+        manager = mgr_fn()
+        if manager != "Aqua":
+            mgr_label = manager or "unknown"
+            return {
+                "available": False,
+                "kind": "headless_background",
+                "manager": manager,
+                "gl_renderer": None,
+                "software_gl": False,
+                "reason": (
+                    "headless macOS CI runner lacks Aqua WindowServer/NSGL display session "
+                    f"(launchctl managername={mgr_label})"
+                ),
+            }
         return {
             "available": True,
             "kind": "cocoa_metal",
+            "manager": manager,
             "gl_renderer": "Apple Metal",
             "software_gl": False,
         }
