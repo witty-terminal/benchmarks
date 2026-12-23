@@ -221,7 +221,12 @@ jobs:
         run: |
           brew install freetype harfbuzz fontconfig oniguruma pkg-config gettext
           for cask in ghostty kitty alacritty; do
-            brew install --cask --no-quarantine "$cask" || echo "warning: $cask cask install failed; will record skipped"
+            brew install --cask "$cask" || echo "warning: $cask cask install failed; will record skipped"
+          done
+          for app in /Applications/Ghostty.app /Applications/kitty.app /Applications/Alacritty.app; do
+            if [[ -d "$app" ]]; then
+              xattr -dr com.apple.quarantine "$app" || true
+            fi
           done
 
       - name: Install Metal toolchain
@@ -235,10 +240,19 @@ jobs:
 
       - name: Build Witty.app and witty-bench (ReleaseFast)
         working-directory: witty
+        env:
+          V_C_ERROR_BUG_REPORT_DISABLED: "1"
+          V_MACOS_V3_NO_FALLBACK: "1"
+          VFLAGS: -cc clang -nocache
         run: |
+          v wipe-cache || true
+          bash .github/scripts/ci-build.sh install \
+            -Doptimize=ReleaseFast -Dstrip=true \
+            -Demit-xcframework=false -Demit-macos-app=true -Demit-docs=false
           bash .github/scripts/ci-build.sh install \
             -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true \
-            -Demit-xcframework=false -Demit-macos-app=true -Demit-docs=false
+            -Demit-exe=false -Demit-xcframework=false -Demit-macos-app=false \
+            -Demit-docs=false -Dsentry=false
           tar -czf "$RUNNER_TEMP/witty-macos-arm64.tar.gz" -C "$RUNNER_TEMP" witty
           "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" --version
 
