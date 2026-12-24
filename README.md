@@ -38,7 +38,7 @@ Every published result in this repository adheres to strict reproducibility rule
 - `tests/`: Python `unittest` suite covering payload determinism, statistics, Schema `3.0.0` validation, report invariants, and mock adapter execution.
 - `.github/workflows/ci.yml`: Unit tests, syntax checks, Schema `3.0.0` smoke checks, and Action SHA pinning verification.
 - `.github/workflows/benchmark.yml`: Multi-OS CI benchmark workflow targeting `ubuntu-26.04` and `macos-15` (accepting `witty_repo` and `witty_ref` inputs).
-- [`BENCHMARKS.md`](BENCHMARKS.md) & [`results/latest.json`](results/latest.json): Latest verified multi-OS measurements from GitHub Actions CI run [`51472287334`](https://github.com/witty-terminal/benchmarks/actions/runs/51472287334).
+- [`BENCHMARKS.md`](BENCHMARKS.md) & [`results/latest.json`](results/latest.json): Latest verified multi-OS measurements from GitHub Actions CI run [`51494123650`](https://github.com/witty-terminal/benchmarks/actions/runs/51494123650).
 
 ## Usage
 
