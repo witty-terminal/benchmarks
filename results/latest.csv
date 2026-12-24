@@ -1,0 +1,9 @@
+platform,terminal,status,version,binary_bytes,bundle_or_prefix_bytes,startup_cold_p50_ms,startup_warm_p50_ms,startup_warm_p95_ms,vt_dense_ascii_mib_s,vt_sgr_color_flood_mib_s,vt_unicode_grapheme_mib_s,vt_alt_screen_tui_mib_s,mem_idle_rss_mib,mem_idle_pss_mib,mem_100k_rss_mib,mem_100k_pss_mib
+linux,witty,ok,Witty 1.3.0-master+1882343,26179008,29849155,634.544,88.124,93.383,33.561,15.25,10.598,18.556,210.184,177.18,240.484,207.272
+linux,ghostty,ok,Ghostty 1.4.0,29374944,35415090,975.669,293.464,296.842,115.388,49.455,30.352,47.659,256.559,217.064,272.52,233.025
+linux,kitty,ok,kitty 0.45.0 created by Kovid Goyal,84432,34669270,880.331,596.17,598.936,39.243,43.277,29.102,40.017,191.926,152.106,566.062,526.213
+linux,alacritty,ok,alacritty 0.16.1,8734232,8807459,94.389,54.632,55.818,51.482,91.241,52.682,88.048,134.098,100.761,423.527,390.19
+macos,witty,skipped,Witty 1.3.0-master+1882343,25746672,35566959,,,,,,,,,,,
+macos,ghostty,skipped,Ghostty 1.4.0,45165232,67299065,,,,,,,,,,,
+macos,kitty,skipped,kitty 0.51.1 created by Kovid Goyal,473632,257172482,,,,,,,,,,,
+macos,alacritty,skipped,,,,,,,,,,,,,,

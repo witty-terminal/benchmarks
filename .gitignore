@@ -9,4 +9,5 @@ results/*.json
 results/*.md
 results/*.csv
 !results/latest.json
+!results/latest.csv
 !results/.gitkeep
