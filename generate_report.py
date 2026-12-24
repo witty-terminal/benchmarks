@@ -158,6 +158,10 @@ def merge_platform_reports(
     return merged
 
 
+def _one_line(val: Any) -> str:
+    return " ".join(str(val).split())
+
+
 def _fmt_ms(val: float | None) -> str:
     return f"{val:.3f}" if isinstance(val, (int, float)) else "n/a"
 
@@ -212,7 +216,7 @@ def _render_platform_section(plat_name: str, plat: dict[str, Any]) -> list[str]:
             continue
         if entry.get("status") != "ok":
             lines.append(
-                f"| `{tid}` | `{entry.get('status')}` ({entry.get('skip_reason')}) | "
+                f"| `{tid}` | `{entry.get('status')}` ({_one_line(entry.get('skip_reason') or '')}) | "
                 f"`{entry.get('version') or 'n/a'}` | n/a | 0 | n/a | n/a | n/a | n/a | n/a |"
             )
             continue
@@ -268,7 +272,7 @@ def _render_platform_section(plat_name: str, plat: dict[str, Any]) -> list[str]:
             continue
         mem = entry.get("memory") or {}
         if entry.get("status") != "ok" or mem.get("status") != "ok":
-            reason = entry.get("skip_reason") or mem.get("skip_reason") or "skipped"
+            reason = _one_line(entry.get("skip_reason") or mem.get("skip_reason") or "skipped")
             lines.append(f"| `{tid}` | `{reason}` | n/a | n/a | n/a | n/a | n/a |")
             continue
         idle = mem.get("idle") or {}
