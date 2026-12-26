@@ -51,10 +51,13 @@ while i < len(argv):
     if arg == "-e":
         cmd = argv[i + 1 :]
         break
+    if arg == "--":
+        cmd = argv[i + 1 :]
+        break
     if arg in ("--config", "--config-file"):
         i += 2
         continue
-    if arg.startswith("--"):
+    if arg in ("start", "--always-new-process") or arg.startswith("--"):
         i += 1
         continue
     cmd = argv[i:]
@@ -146,6 +149,123 @@ class CounterbalancingAndAdapterTests(unittest.TestCase):
             cmd = adapter.build_launch_cmd(["cmd.exe", "/c", "echo"], cfg, platform_name="windows")
             self.assertEqual(cmd[0], str(exe.resolve()))
             self.assertIn("-e", cmd)
+
+    def test_wezterm_and_foot_configs_launch_cmds_and_platform_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake = tmp_dir / "mock_term"
+            fake.write_text("#!/bin/sh\necho mock 1.0\n", encoding="utf-8")
+            fake.chmod(0o755)
+
+            wez = tb.TerminalAdapter("wezterm", "WezTerm", fake)
+            w_cfg = wez.build_config(tmp_dir, cols=120, rows=40, scrollback_lines=250_000)
+            w_text = w_cfg.read_text(encoding="utf-8")
+            self.assertIn("config.initial_cols = 120", w_text)
+            self.assertIn("config.initial_rows = 40", w_text)
+            self.assertIn("config.scrollback_lines = 250000", w_text)
+            self.assertIn("NeverPrompt", w_text)
+            w_cmd = wez.build_launch_cmd(["/bin/sh", "-c", "true"], w_cfg)
+            self.assertEqual(
+                w_cmd[:6],
+                [str(fake), "--config-file", str(w_cfg), "start", "--always-new-process", "--"],
+            )
+
+            foot = tb.TerminalAdapter("foot", "Foot", fake)
+            f_cfg = foot.build_config(tmp_dir, cols=120, rows=40, scrollback_lines=250_000)
+            f_text = f_cfg.read_text(encoding="utf-8")
+            self.assertIn("initial-window-size-chars=120x40", f_text)
+            self.assertIn("lines=250000", f_text)
+            self.assertIn("blink=no", f_text)
+            f_cmd = foot.build_launch_cmd(["/bin/sh", "-c", "true"], f_cfg)
+            self.assertEqual(f_cmd[:2], [str(fake), f"--config={f_cfg}"])
+
+            missing_foot_mac = tb.discover_terminal(
+                "foot", which_fn=lambda _n: None, platform_name="darwin"
+            )
+            self.assertIn("Wayland-only", missing_foot_mac.skip_reason or "")
+
+            ok_x11, st_x11, cls_x11, rsn_x11 = tb.check_display_compatibility(
+                "foot", "linux", {"available": True, "gui_window_available": True, "kind": "x11"}
+            )
+            self.assertFalse(ok_x11)
+            self.assertEqual(st_x11, "unsupported")
+            self.assertEqual(cls_x11, "UNSUPPORTED")
+            self.assertIn("Wayland compositor", rsn_x11 or "")
+
+            ok_wl, _, _, _ = tb.check_display_compatibility(
+                "foot", "linux", {"available": True, "gui_window_available": True, "kind": "wayland"}
+            )
+            self.assertTrue(ok_wl)
+
+    def test_foot_installed_on_linux_x11_is_classified_unsupported_while_wezterm_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            mock_bin = tmp_dir / "bin" / "mock-term"
+            mock_bin.parent.mkdir(parents=True)
+            mock_bin.write_text(MOCK_TERMINAL_SCRIPT, encoding="utf-8")
+            mock_bin.chmod(0o755)
+
+            x11_env = {
+                "timestamp_utc": "2026-12-26T00:00:00+00:00",
+                "hostname": "linux-x11",
+                "os": "Linux",
+                "os_release": "6.12",
+                "kernel": "Linux 6.12",
+                "platform": "Linux-x86_64",
+                "arch": "x86_64",
+                "cpu_model": "Test CPU",
+                "cpu_count": 4,
+                "ram_total_bytes": 16 * 1024**3,
+                "ram_total_mib": 16384.0,
+                "ram_available_bytes": 12 * 1024**3,
+                "ram_available_mib": 12288.0,
+                "python": "3.14.0",
+                "gnu_time_present": False,
+                "display": {
+                    "available": True,
+                    "gui_window_available": True,
+                    "kind": "x11",
+                    "software_gl": True,
+                    "gl_renderer": "llvmpipe",
+                },
+                "cgroup": {"cgroup_throttled": False, "throttle_reasons": []},
+                "cgroup_throttled": False,
+                "cache_semantics": bench.cache_eviction_semantics("linux"),
+                "compiler": "clang",
+                "v_version": "V 0.5.3",
+                "witty_commit": "deadbeef",
+                "witty_git_dirty": False,
+                "build_flags": [],
+                "sample_sizes": {},
+            }
+            with (
+                mock.patch.object(tb, "_platform_key", return_value="linux"),
+                mock.patch.object(tb.bench, "collect_environment", return_value=x11_env),
+            ):
+                report = tb.run_suite(
+                    terminals=["wezterm", "foot"],
+                    runs=1,
+                    cold_runs=1,
+                    warmup_runs=0,
+                    vt_runs=1,
+                    vt_warmup=0,
+                    payload_scale=0.001,
+                    skip_idle_power=True,
+                    skip_scrollback_scaling=True,
+                    skip_frame_pacing=True,
+                    wezterm_bin=mock_bin,
+                    foot_bin=mock_bin,
+                )
+
+            gr.validate_schema_v4(report)
+            terms = report["platforms"]["linux"]["terminals"]
+            self.assertEqual(terms["wezterm"]["status"], "ok")
+            self.assertEqual(terms["wezterm"]["classification"], "PASS")
+            self.assertEqual(terms["wezterm"]["startup_warm"]["n"], 1)
+            self.assertEqual(terms["foot"]["status"], "unsupported")
+            self.assertEqual(terms["foot"]["classification"], "UNSUPPORTED")
+            self.assertIn("Wayland compositor", terms["foot"]["skip_reason"])
+            self.assertIsNotNone(terms["foot"]["size"])
 
     def test_macos_app_bundle_and_wrapper_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:

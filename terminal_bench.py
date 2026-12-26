@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty).
+"""Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty, wezterm, foot).
 
 Measures across Linux, macOS, and Windows (strictly separated per OS):
   - Counterbalanced / randomized trial blocks with recorded PRNG order_seed & schedule
@@ -34,7 +34,7 @@ from typing import Any
 import bench
 import vte_bench
 
-TERMINAL_ORDER = ("witty", "ghostty", "kitty", "alacritty")
+TERMINAL_ORDER = ("witty", "ghostty", "kitty", "alacritty", "wezterm", "foot")
 DEFAULT_ORDER_SEED = 20260401
 DEFAULT_SCROLLBACK_TIERS = (1_000, 100_000, 1_000_000, 10_000_000)
 
@@ -531,6 +531,47 @@ class TerminalAdapter:
                 encoding="utf-8",
             )
             return cfg
+        if self.terminal_id == "wezterm":
+            cfg = work_dir / f"wezterm-{scrollback_lines}.lua"
+            cfg.write_text(
+                "\n".join(
+                    [
+                        "local wezterm = require 'wezterm'",
+                        "local config = wezterm.config_builder and wezterm.config_builder() or {}",
+                        f"config.initial_cols = {cols}",
+                        f"config.initial_rows = {rows}",
+                        f"config.scrollback_lines = {max(1000, scrollback_lines)}",
+                        "config.window_close_confirmation = 'NeverPrompt'",
+                        "config.enable_tab_bar = false",
+                        "config.default_cursor_style = 'SteadyBlock'",
+                        "config.check_for_updates = false",
+                        "config.automatically_reload_config = false",
+                        "return config",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            return cfg
+        if self.terminal_id == "foot":
+            cfg = work_dir / f"foot-{scrollback_lines}.ini"
+            cfg.write_text(
+                "\n".join(
+                    [
+                        "[main]",
+                        f"initial-window-size-chars={cols}x{rows}",
+                        "",
+                        "[scrollback]",
+                        f"lines={max(1000, scrollback_lines)}",
+                        "",
+                        "[cursor]",
+                        "blink=no",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            return cfg
         raise ValueError(f"unsupported terminal_id {self.terminal_id}")
 
     def build_launch_cmd(
@@ -566,6 +607,18 @@ class TerminalAdapter:
             return [exe, "--config", str(config_path), *child_cmd]
         if self.terminal_id == "alacritty":
             return [exe, "--config-file", str(config_path), "-e", *child_cmd]
+        if self.terminal_id == "wezterm":
+            return [
+                exe,
+                "--config-file",
+                str(config_path),
+                "start",
+                "--always-new-process",
+                "--",
+                *child_cmd,
+            ]
+        if self.terminal_id == "foot":
+            return [exe, f"--config={config_path}", *child_cmd]
         raise ValueError(f"unsupported terminal_id {self.terminal_id}")
 
     def build_screenshot_cmd(
@@ -604,8 +657,13 @@ def _windows_app_candidates(terminal_id: str) -> list[Path]:
     mapping = {
         "witty": [Path(prog) / "Witty" / "bin" / "witty.exe"],
         "alacritty": [Path(prog) / "Alacritty" / "alacritty.exe"],
+        "wezterm": [
+            Path(prog) / "WezTerm" / "wezterm.exe",
+            Path(prog) / "WezTerm" / "wezterm-gui.exe",
+        ],
         "kitty": [],
         "ghostty": [],
+        "foot": [],
     }
     cands.extend(mapping.get(terminal_id, []))
     if local:
@@ -800,12 +858,16 @@ def discover_terminal(
         "ghostty": "Ghostty",
         "kitty": "Kitty",
         "alacritty": "Alacritty",
+        "wezterm": "WezTerm",
+        "foot": "Foot",
     }
     app_names = {
         "witty": ("Witty", "witty"),
         "ghostty": ("Ghostty", "ghostty"),
         "kitty": ("kitty", "kitty"),
         "alacritty": ("Alacritty", "alacritty"),
+        "wezterm": ("WezTerm", "wezterm"),
+        "foot": ("foot", "foot"),
     }
     display_name = display_names[terminal_id]
     app_name, exe_name = app_names[terminal_id]
@@ -861,12 +923,16 @@ def discover_terminal(
                 resolved = raw_path.resolve()
 
     if resolved is None:
+        if terminal_id == "foot" and plat != "linux":
+            reason = "foot is a Linux Wayland-only terminal emulator"
+        else:
+            reason = f"{terminal_id} executable not found on PATH or standard install paths"
         return TerminalAdapter(
             terminal_id=terminal_id,
             display_name=display_name,
             binary_path=None,
             tarball_path=tarball_path,
-            skip_reason=f"{terminal_id} executable not found on PATH or standard install paths",
+            skip_reason=reason,
         )
 
     if plat == "darwin":
@@ -1864,6 +1930,38 @@ def compare_reports(
     return comparisons
 
 
+def check_display_compatibility(
+    terminal_id: str,
+    plat_key: str,
+    display: dict[str, Any],
+) -> tuple[bool, str, str, str | None]:
+    """Check whether a discovered terminal supports the host OS and active display server."""
+    if terminal_id == "foot":
+        if plat_key != "linux":
+            return (
+                False,
+                "unsupported",
+                bench.Classification.UNSUPPORTED.value,
+                f"foot is a Linux Wayland-only terminal emulator (host={plat_key})",
+            )
+        gui_ok = bool(display.get("gui_window_available", display.get("available")))
+        if not gui_ok:
+            return (
+                False,
+                "blocked",
+                bench.Classification.BLOCKED.value,
+                display.get("reason") or "Wayland compositor unavailable for foot",
+            )
+        if display.get("kind") != "wayland":
+            return (
+                False,
+                "unsupported",
+                bench.Classification.UNSUPPORTED.value,
+                f"foot requires a Wayland compositor (WAYLAND_DISPLAY unset; current display kind={display.get('kind')})",
+            )
+    return True, "ok", bench.Classification.PASS.value, None
+
+
 def run_suite(
     *,
     terminals: list[str] | None = None,
@@ -1892,6 +1990,8 @@ def run_suite(
     ghostty_bin: Path | None = None,
     kitty_bin: Path | None = None,
     alacritty_bin: Path | None = None,
+    wezterm_bin: Path | None = None,
+    foot_bin: Path | None = None,
     witty_repo: str = "witty-terminal/witty",
     witty_ref: str = "master",
     witty_commit: str | None = None,
@@ -1926,6 +2026,8 @@ def run_suite(
         "ghostty": ghostty_bin,
         "kitty": kitty_bin,
         "alacritty": alacritty_bin,
+        "wezterm": wezterm_bin,
+        "foot": foot_bin,
     }
     explicit_prefixes = {"witty": witty_prefix}
     explicit_tarballs = {"witty": witty_tarball}
@@ -1996,14 +2098,17 @@ def run_suite(
             )
             adapters[tid] = adapter
             if adapter.binary_path is None:
-                is_win_unsupported = plat_key == "windows" and tid in ("ghostty", "kitty")
+                is_platform_unsupported = (
+                    (plat_key == "windows" and tid in ("ghostty", "kitty", "foot"))
+                    or (plat_key != "linux" and tid == "foot")
+                )
                 terminal_results[tid] = {
                     "id": tid,
                     "name": adapter.display_name,
-                    "status": "unsupported" if is_win_unsupported else "skipped",
+                    "status": "unsupported" if is_platform_unsupported else "skipped",
                     "classification": (
                         bench.Classification.UNSUPPORTED.value
-                        if is_win_unsupported
+                        if is_platform_unsupported
                         else bench.Classification.SKIPPED.value
                     ),
                     "skip_reason": adapter.skip_reason,
@@ -2031,6 +2136,43 @@ def run_suite(
                 }
                 continue
             sizes[tid] = measure_terminal_size(adapter)
+            if not probe_only:
+                compat_ok, compat_status, compat_cls, compat_reason = check_display_compatibility(
+                    tid, plat_key, display
+                )
+                if not compat_ok:
+                    terminal_results[tid] = {
+                        "id": tid,
+                        "name": adapter.display_name,
+                        "status": compat_status,
+                        "classification": compat_cls,
+                        "skip_reason": compat_reason,
+                        "version": adapter.version,
+                        "binary": str(adapter.binary_path),
+                        "size": sizes[tid],
+                        "startup_cold": bench.summarize_ms([]),
+                        "startup_warm": bench.summarize_ms([]),
+                        "first_frame": {
+                            "status": "unsupported",
+                            "classification": bench.Classification.UNSUPPORTED.value,
+                            "skip_reason": f"{tid} has no CLI --screenshot first-frame hook",
+                            "distribution": bench.summarize_ms([]),
+                        },
+                        "frame_pacing": {
+                            "status": compat_status,
+                            "classification": compat_cls,
+                            "skip_reason": compat_reason,
+                        },
+                        "vt_throughput": {},
+                        "idle_power": {
+                            "status": compat_status,
+                            "classification": compat_cls,
+                            "skip_reason": compat_reason,
+                        },
+                        "scrollback_scaling": {},
+                        "memory": None,
+                    }
+                    continue
             configs[tid] = adapter.build_config(work_dir, cols=cols, rows=rows)
 
         ready_tids = [tid for tid in selected if tid not in terminal_results]
@@ -2472,7 +2614,7 @@ def main(argv: list[str] | None = None) -> int:
         "--terminal",
         action="append",
         choices=TERMINAL_ORDER,
-        help="Restrict to specific terminal(s); defaults to all four",
+        help="Restrict to specific terminal(s); defaults to all configured terminals",
     )
     ap.add_argument("--probe-only", action="store_true", help="Probe availability without executing terminals")
     ap.add_argument("--runs", type=int, default=10, help="Warm startup runs (>= 10 recommended)")
@@ -2504,6 +2646,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ghostty-bin", type=Path, default=None)
     ap.add_argument("--kitty-bin", type=Path, default=None)
     ap.add_argument("--alacritty-bin", type=Path, default=None)
+    ap.add_argument("--wezterm-bin", type=Path, default=None)
+    ap.add_argument("--foot-bin", type=Path, default=None)
     ap.add_argument("--witty-repo", default="witty-terminal/witty")
     ap.add_argument("--witty-ref", default="master")
     ap.add_argument("--witty-commit", default=None)
@@ -2547,6 +2691,8 @@ def main(argv: list[str] | None = None) -> int:
         ghostty_bin=a.ghostty_bin,
         kitty_bin=a.kitty_bin,
         alacritty_bin=a.alacritty_bin,
+        wezterm_bin=a.wezterm_bin,
+        foot_bin=a.foot_bin,
         witty_repo=a.witty_repo,
         witty_ref=a.witty_ref,
         witty_commit=a.witty_commit,

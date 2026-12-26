@@ -1,8 +1,8 @@
 # Witty Terminal Benchmarks
 
 Reproducible, cross-platform benchmark suite comparing **Witty** (`witty-terminal/witty`) against
-**Ghostty**, **Kitty**, and **Alacritty** on Linux (`ubuntu-26.04`), macOS (`macos-15`), and
-Windows (`windows-2022`).
+**Ghostty**, **Kitty**, **Alacritty**, **WezTerm**, and **Foot** (Linux Wayland) on Linux
+(`ubuntu-26.04`), macOS (`macos-15`), and Windows (`windows-2022`).
 
 ## Methodology (Schema `4.0.0`)
 
