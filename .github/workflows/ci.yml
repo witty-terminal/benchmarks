@@ -64,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           for wf in .github/workflows/*.yml; do
-            if grep -nE '^\s*-?\s*uses:' "$wf" | grep -qvE '@[0-9a-f]{40}\b'; then
+            if grep -qvE '@[0-9a-f]{40}\b' < <(grep -nE '^\s*-?\s*uses:' "$wf" || true); then
               echo "Unpinned action found in $wf" >&2
               exit 1
             fi

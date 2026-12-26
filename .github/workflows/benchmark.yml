@@ -124,17 +124,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends "$tmp_deb/$asset"
           ghostty --version
 
-      - name: Install V and UI for witty
+      - name: Install V for witty
+        working-directory: witty
+        run: bash .github/scripts/install-v.sh
+
+      - name: Install UI for witty
         working-directory: witty
         run: |
-          bash .github/scripts/install-v.sh
-          bash .github/scripts/install-ui.sh
+          if [[ -f .github/scripts/install_ui.vsh ]]; then
+            v run .github/scripts/install_ui.vsh
+          else
+            bash .github/scripts/install-ui.sh
+          fi
 
       - name: Build Witty and witty-bench (ReleaseFast)
         working-directory: witty
         run: |
-          bash .github/scripts/ci-build.sh install --system \
-            -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          if [[ -f .github/scripts/ci_build.vsh ]]; then
+            v run .github/scripts/ci_build.vsh install --system \
+              -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          else
+            bash .github/scripts/ci-build.sh install --system \
+              -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          fi
           tar -czf "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" witty
           "$RUNNER_TEMP/witty/bin/witty" --version
 
@@ -143,6 +155,9 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "1"
           GSETTINGS_BACKEND: memory
           XDG_SESSION_TYPE: x11
+          WITTY_REPO: ${{ steps.target.outputs.witty_repo }}
+          WITTY_REF: ${{ steps.target.outputs.witty_ref }}
+          WITTY_COMMIT: ${{ steps.witty_meta.outputs.commit }}
           RUNS: ${{ github.event.inputs.runs || '10' }}
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
@@ -163,9 +178,9 @@ jobs:
               --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
               --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
               --witty-repo-dir witty \
-              --witty-repo "${{ steps.target.outputs.witty_repo }}" \
-              --witty-ref "${{ steps.target.outputs.witty_ref }}" \
-              --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+              --witty-repo "$WITTY_REPO" \
+              --witty-ref "$WITTY_REF" \
+              --witty-commit "$WITTY_COMMIT" \
               --build-flag "-Doptimize=ReleaseFast" \
               --build-flag "-Dstrip=true" \
               --output results/linux.json \
@@ -245,11 +260,18 @@ jobs:
           echo "launchctl managername: $(launchctl managername || true)"
           system_profiler SPDisplaysDataType || true
 
-      - name: Install V and UI for witty
+      - name: Install V for witty
+        working-directory: witty
+        run: bash .github/scripts/install-v.sh
+
+      - name: Install UI for witty
         working-directory: witty
         run: |
-          bash .github/scripts/install-v.sh
-          bash .github/scripts/install-ui.sh
+          if [[ -f .github/scripts/install_ui.vsh ]]; then
+            v run .github/scripts/install_ui.vsh
+          else
+            bash .github/scripts/install-ui.sh
+          fi
 
       - name: Build Witty.app and witty-bench (ReleaseFast)
         working-directory: witty
@@ -259,18 +281,31 @@ jobs:
           VFLAGS: -cc clang -nocache
         run: |
           v wipe-cache || true
-          bash .github/scripts/ci-build.sh install \
-            -Doptimize=ReleaseFast -Dstrip=true \
-            -Demit-xcframework=false -Demit-macos-app=true -Demit-docs=false
-          bash .github/scripts/ci-build.sh install \
-            -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true \
-            -Demit-exe=false -Demit-xcframework=false -Demit-macos-app=false \
-            -Demit-docs=false -Dsentry=false
+          if [[ -f .github/scripts/ci_build.vsh ]]; then
+            v run .github/scripts/ci_build.vsh install \
+              -Doptimize=ReleaseFast -Dstrip=true \
+              -Demit-xcframework=false -Demit-macos-app=true -Demit-docs=false
+            v run .github/scripts/ci_build.vsh install \
+              -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true \
+              -Demit-exe=false -Demit-xcframework=false -Demit-macos-app=false \
+              -Demit-docs=false -Dsentry=false
+          else
+            bash .github/scripts/ci-build.sh install \
+              -Doptimize=ReleaseFast -Dstrip=true \
+              -Demit-xcframework=false -Demit-macos-app=true -Demit-docs=false
+            bash .github/scripts/ci-build.sh install \
+              -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true \
+              -Demit-exe=false -Demit-xcframework=false -Demit-macos-app=false \
+              -Demit-docs=false -Dsentry=false
+          fi
           tar -czf "$RUNNER_TEMP/witty-macos-arm64.tar.gz" -C "$RUNNER_TEMP" witty
           "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" --version
 
       - name: Run sequential macOS terminal benchmarks (incl. Metal offscreen --screenshot)
         env:
+          WITTY_REPO: ${{ steps.target.outputs.witty_repo }}
+          WITTY_REF: ${{ steps.target.outputs.witty_ref }}
+          WITTY_COMMIT: ${{ steps.witty_meta.outputs.commit }}
           RUNS: ${{ github.event.inputs.runs || '10' }}
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
@@ -290,9 +325,9 @@ jobs:
             --witty-tarball "$RUNNER_TEMP/witty-macos-arm64.tar.gz" \
             --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
             --witty-repo-dir witty \
-            --witty-repo "${{ steps.target.outputs.witty_repo }}" \
-            --witty-ref "${{ steps.target.outputs.witty_ref }}" \
-            --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+            --witty-repo "$WITTY_REPO" \
+            --witty-ref "$WITTY_REF" \
+            --witty-commit "$WITTY_COMMIT" \
             --build-flag "-Doptimize=ReleaseFast" \
             --build-flag "-Dstrip=true" \
             --output results/macos.json \
@@ -356,11 +391,18 @@ jobs:
           sha=$(git -C witty rev-parse --short HEAD)
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Install V, UI, and Mesa software WGL
+      - name: Install V for witty
+        working-directory: witty
+        run: bash .github/scripts/install-v.sh
+
+      - name: Install UI and Mesa software WGL
         working-directory: witty
         run: |
-          bash .github/scripts/install-v.sh
-          bash .github/scripts/install-ui.sh
+          if [[ -f .github/scripts/install_ui.vsh ]]; then
+            v run .github/scripts/install_ui.vsh
+          else
+            bash .github/scripts/install-ui.sh
+          fi
           mesa="$RUNNER_TEMP/witty-mesa.7z"
           curl -fsSL --retry 3 https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z -o "$mesa"
           echo "c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08  $mesa" | sha256sum -c -
@@ -370,8 +412,13 @@ jobs:
       - name: Build Witty and witty-bench (Windows ReleaseFast)
         working-directory: witty
         run: |
-          bash .github/scripts/ci-build.sh install \
-            -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          if [[ -f .github/scripts/ci_build.vsh ]]; then
+            v run .github/scripts/ci_build.vsh install \
+              -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          else
+            bash .github/scripts/ci-build.sh install \
+              -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          fi
           cp "$RUNNER_TEMP/witty-mesa/x64/opengl32.dll" "$RUNNER_TEMP/witty/bin/"
           cp "$RUNNER_TEMP/witty-mesa/x64/libgallium_wgl.dll" "$RUNNER_TEMP/witty/bin/"
           "$RUNNER_TEMP/witty/bin/witty.exe" --version
@@ -384,6 +431,9 @@ jobs:
       - name: Run sequential Windows terminal benchmarks (ConPTY + Mesa WGL)
         env:
           GALLIUM_DRIVER: llvmpipe
+          WITTY_REPO: ${{ steps.target.outputs.witty_repo }}
+          WITTY_REF: ${{ steps.target.outputs.witty_ref }}
+          WITTY_COMMIT: ${{ steps.witty_meta.outputs.commit }}
           RUNS: ${{ github.event.inputs.runs || '10' }}
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
@@ -403,9 +453,9 @@ jobs:
             --witty-tarball "$RUNNER_TEMP/witty-windows-x86_64.zip" \
             --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench.exe" \
             --witty-repo-dir witty \
-            --witty-repo "${{ steps.target.outputs.witty_repo }}" \
-            --witty-ref "${{ steps.target.outputs.witty_ref }}" \
-            --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+            --witty-repo "$WITTY_REPO" \
+            --witty-ref "$WITTY_REF" \
+            --witty-commit "$WITTY_COMMIT" \
             --build-flag "-Doptimize=ReleaseFast" \
             --build-flag "-Dstrip=true" \
             --output results/windows.json \

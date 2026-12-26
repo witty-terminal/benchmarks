@@ -4,6 +4,14 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+*.c
+*.exe
+*_test
+/bench
+/vte_bench
+/terminal_bench
+/generate_report
+/agent_workloads
 .witty-bench-tmp/
 results/*.json
 results/*.md
