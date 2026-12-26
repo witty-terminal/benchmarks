@@ -35,6 +35,11 @@ on:
         required: false
         default: "1.0"
         type: string
+      order_seed:
+        description: "Counterbalanced order PRNG seed"
+        required: false
+        default: "20260401"
+        type: string
   schedule:
     - cron: "0 6 * * 1"
   repository_dispatch:
@@ -141,6 +146,7 @@ jobs:
           RUNS: ${{ github.event.inputs.runs || '10' }}
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
+          ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
         run: |
           mkdir -p results
           xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" dbus-run-session -- \
@@ -151,13 +157,17 @@ jobs:
               --vt-runs "$VT_RUNS" \
               --vt-warmup 1 \
               --payload-scale "$PAYLOAD_SCALE" \
+              --order-seed "$ORDER_SEED" \
               --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
               --witty-prefix "$RUNNER_TEMP/witty" \
               --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
               --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
+              --witty-repo-dir witty \
               --witty-repo "${{ steps.target.outputs.witty_repo }}" \
               --witty-ref "${{ steps.target.outputs.witty_ref }}" \
               --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+              --build-flag "-Doptimize=ReleaseFast" \
+              --build-flag "-Dstrip=true" \
               --output results/linux.json \
               --md-out results/linux.md \
               --csv-out results/linux.csv
@@ -221,7 +231,7 @@ jobs:
         run: |
           brew install freetype harfbuzz fontconfig oniguruma pkg-config gettext
           for cask in ghostty kitty alacritty; do
-            brew install --cask "$cask" || echo "warning: $cask cask install failed; will record skipped"
+            brew install --cask --no-quarantine "$cask" || echo "warning: $cask cask install failed; will record skipped"
           done
           for app in /Applications/Ghostty.app /Applications/kitty.app /Applications/Alacritty.app; do
             if [[ -d "$app" ]]; then
@@ -229,8 +239,11 @@ jobs:
             fi
           done
 
-      - name: Install Metal toolchain
-        run: xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Install Metal toolchain and probe WindowServer readiness
+        run: |
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          echo "launchctl managername: $(launchctl managername || true)"
+          system_profiler SPDisplaysDataType || true
 
       - name: Install V and UI for witty
         working-directory: witty
@@ -256,11 +269,12 @@ jobs:
           tar -czf "$RUNNER_TEMP/witty-macos-arm64.tar.gz" -C "$RUNNER_TEMP" witty
           "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" --version
 
-      - name: Run sequential macOS terminal benchmarks
+      - name: Run sequential macOS terminal benchmarks (incl. Metal offscreen --screenshot)
         env:
           RUNS: ${{ github.event.inputs.runs || '10' }}
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
+          ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
         run: |
           mkdir -p results
           python3 benchmarks/terminal_bench.py \
@@ -270,13 +284,17 @@ jobs:
             --vt-runs "$VT_RUNS" \
             --vt-warmup 1 \
             --payload-scale "$PAYLOAD_SCALE" \
+            --order-seed "$ORDER_SEED" \
             --witty-bin "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" \
             --witty-prefix "$RUNNER_TEMP/witty/Witty.app" \
             --witty-tarball "$RUNNER_TEMP/witty-macos-arm64.tar.gz" \
             --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
+            --witty-repo-dir witty \
             --witty-repo "${{ steps.target.outputs.witty_repo }}" \
             --witty-ref "${{ steps.target.outputs.witty_ref }}" \
             --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+            --build-flag "-Doptimize=ReleaseFast" \
+            --build-flag "-Dstrip=true" \
             --output results/macos.json \
             --md-out results/macos.md \
             --csv-out results/macos.csv
@@ -292,10 +310,123 @@ jobs:
             results/macos.csv
           if-no-files-found: error
 
+  windows:
+    name: Windows Benchmarks (windows-2022 x86_64 + ConPTY + Mesa WGL)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      VFLAGS: -cc gcc
+      V_BOOTSTRAP_CC: gcc
+      CC: clang
+      CXX: clang++
+      V_C_ERROR_BUG_REPORT_DISABLED: "1"
+      WITTY_BUILD_VERBOSE: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout benchmarks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: benchmarks
+          persist-credentials: false
+
+      - name: Resolve target witty repo and ref
+        id: target
+        env:
+          INPUT_REPO: ${{ github.event.inputs.witty_repo || github.event.client_payload.witty_repo || '' }}
+          INPUT_REF: ${{ github.event.inputs.witty_ref || github.event.client_payload.witty_ref || '' }}
+        run: |
+          repo="${INPUT_REPO:-witty-terminal/witty}"
+          ref="${INPUT_REF:-master}"
+          echo "witty_repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "witty_ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout witty (${{ steps.target.outputs.witty_repo }}@${{ steps.target.outputs.witty_ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ steps.target.outputs.witty_repo }}
+          ref: ${{ steps.target.outputs.witty_ref }}
+          path: witty
+          persist-credentials: false
+
+      - name: Record witty commit SHA
+        id: witty_meta
+        run: |
+          sha=$(git -C witty rev-parse --short HEAD)
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Install V, UI, and Mesa software WGL
+        working-directory: witty
+        run: |
+          bash .github/scripts/install-v.sh
+          bash .github/scripts/install-ui.sh
+          mesa="$RUNNER_TEMP/witty-mesa.7z"
+          curl -fsSL --retry 3 https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z -o "$mesa"
+          echo "c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08  $mesa" | sha256sum -c -
+          7z x "$mesa" "-o$RUNNER_TEMP/witty-mesa" x64/opengl32.dll x64/libgallium_wgl.dll
+          choco install -y alacritty || echo "warning: alacritty install failed; will record skipped"
+
+      - name: Build Witty and witty-bench (Windows ReleaseFast)
+        working-directory: witty
+        run: |
+          bash .github/scripts/ci-build.sh install \
+            -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          cp "$RUNNER_TEMP/witty-mesa/x64/opengl32.dll" "$RUNNER_TEMP/witty/bin/"
+          cp "$RUNNER_TEMP/witty-mesa/x64/libgallium_wgl.dll" "$RUNNER_TEMP/witty/bin/"
+          "$RUNNER_TEMP/witty/bin/witty.exe" --version
+
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "$env:RUNNER_TEMP/witty" -DestinationPath "$env:RUNNER_TEMP/witty-windows-x86_64.zip"
+
+      - name: Run sequential Windows terminal benchmarks (ConPTY + Mesa WGL)
+        env:
+          GALLIUM_DRIVER: llvmpipe
+          RUNS: ${{ github.event.inputs.runs || '10' }}
+          VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
+          PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
+          ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
+        run: |
+          mkdir -p results
+          python3 benchmarks/terminal_bench.py \
+            --runs "$RUNS" \
+            --cold-runs 1 \
+            --warmup 1 \
+            --vt-runs "$VT_RUNS" \
+            --vt-warmup 1 \
+            --payload-scale "$PAYLOAD_SCALE" \
+            --order-seed "$ORDER_SEED" \
+            --witty-bin "$RUNNER_TEMP/witty/bin/witty.exe" \
+            --witty-prefix "$RUNNER_TEMP/witty" \
+            --witty-tarball "$RUNNER_TEMP/witty-windows-x86_64.zip" \
+            --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench.exe" \
+            --witty-repo-dir witty \
+            --witty-repo "${{ steps.target.outputs.witty_repo }}" \
+            --witty-ref "${{ steps.target.outputs.witty_ref }}" \
+            --witty-commit "${{ steps.witty_meta.outputs.commit }}" \
+            --build-flag "-Doptimize=ReleaseFast" \
+            --build-flag "-Dstrip=true" \
+            --output results/windows.json \
+            --md-out results/windows.md \
+            --csv-out results/windows.csv
+          cat results/windows.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Windows benchmark artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-benchmark-results
+          path: |
+            results/windows.json
+            results/windows.md
+            results/windows.csv
+          if-no-files-found: error
+
   report:
     name: Consolidate Multi-OS Benchmark Report
-    needs: [linux, macos]
-    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.macos.result == 'success') }}
+    needs: [linux, macos, windows]
+    if: ${{ !cancelled() && (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -319,12 +450,20 @@ jobs:
           name: macos-benchmark-results
           path: downloaded
 
-      - name: Merge Linux and macOS artifacts into Schema 3.0.0 report
+      - name: Download Windows results
+        if: needs.windows.result == 'success'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: windows-benchmark-results
+          path: downloaded
+
+      - name: Merge Linux, macOS, and Windows artifacts into Schema 4.0.0 report
         run: |
           mkdir -p out
           python3 benchmarks/generate_report.py \
             --linux downloaded/linux.json \
             --macos downloaded/macos.json \
+            --windows downloaded/windows.json \
             --output out/latest.json \
             --md-out out/BENCHMARKS.md \
             --csv-out out/latest.csv

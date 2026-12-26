@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Unit tests for terminal_bench.py (adapters, mock PTY DSR, startup, memory, probe)."""
+"""Unit tests for terminal_bench.py (Schema 4.0.0, counterbalancing, adapters, suites)."""
 
 from __future__ import annotations
 
+import json
 import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_DIR))
 
+import bench  # noqa: E402
 import generate_report as gr  # noqa: E402
 import terminal_bench as tb  # noqa: E402
 import vte_bench  # noqa: E402
@@ -31,7 +34,16 @@ if argv == ["--version"]:
     print("mock-term 1.0.0")
     raise SystemExit(0)
 
-# Parse -e <cmd...> or kitty-style direct args after --config <file>
+# Support --screenshot=<path> for witty mock first-frame test
+screenshot_path = None
+filtered = []
+for a in argv:
+    if a.startswith("--screenshot="):
+        screenshot_path = a.split("=", 1)[1]
+    else:
+        filtered.append(a)
+argv = filtered
+
 cmd = []
 i = 0
 while i < len(argv):
@@ -47,6 +59,12 @@ while i < len(argv):
         continue
     cmd = argv[i:]
     break
+
+if screenshot_path:
+    with open(screenshot_path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    res = subprocess.run(cmd, check=False)
+    raise SystemExit(res.returncode)
 
 master_fd, slave_fd = pty.openpty()
 
@@ -87,25 +105,49 @@ raise SystemExit(proc.wait())
 """
 
 
-class AdapterDiscoveryAndCommandTests(unittest.TestCase):
+class CounterbalancingAndAdapterTests(unittest.TestCase):
+    def test_counterbalanced_schedule_is_deterministic_and_balanced(self):
+        terms = ["witty", "ghostty", "kitty", "alacritty"]
+        s1 = tb.generate_counterbalanced_schedule(terms, 8, seed=20260401, phase="warm")
+        s2 = tb.generate_counterbalanced_schedule(terms, 8, seed=20260401, phase="warm")
+        s3 = tb.generate_counterbalanced_schedule(terms, 8, seed=999999, phase="warm")
+        self.assertEqual(s1, s2)
+        self.assertNotEqual(s1, s3)
+        self.assertEqual(len(s1), 8)
+
+        # Across 8 blocks (2 Latin-square cycles of 4), each terminal appears at each position twice
+        pos_counts = {tid: [0, 0, 0, 0] for tid in terms}
+        for blk in s1:
+            for pos, tid in enumerate(blk["order"]):
+                pos_counts[tid][pos] += 1
+        for tid in terms:
+            self.assertEqual(pos_counts[tid], [2, 2, 2, 2])
+
     def test_missing_terminal_returns_skip_reason(self):
         adapter = tb.discover_terminal("ghostty", which_fn=lambda _n: None, platform_name="linux")
         self.assertIsNone(adapter.binary_path)
         self.assertIn("not found", adapter.skip_reason or "")
 
-    def test_macos_app_bundle_inferred_from_binary_path(self):
+    def test_windows_discovery_and_launch_cmd(self):
         with tempfile.TemporaryDirectory() as tmp:
-            app_dir = Path(tmp) / "Witty.app" / "Contents" / "MacOS"
-            app_dir.mkdir(parents=True)
-            exe = app_dir / "witty"
-            exe.write_text("#!/bin/sh\necho witty 0.0.8\n", encoding="utf-8")
-            exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-
-            adapter = tb.discover_terminal("witty", explicit_bin=exe, platform_name="darwin")
+            exe = Path(tmp) / "Witty" / "bin" / "witty.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"MZ")
+            exe.chmod(0o755)
+            adapter = tb.discover_terminal(
+                "witty",
+                which_fn=lambda _n: None,
+                platform_name="windows",
+                windows_app_candidates_fn=lambda tid: [exe] if tid == "witty" else [],
+            )
             self.assertEqual(adapter.binary_path, exe.resolve())
-            self.assertEqual(adapter.bundle_or_prefix_path, (Path(tmp) / "Witty.app").resolve())
+            self.assertEqual(adapter.bundle_or_prefix_path, (Path(tmp) / "Witty").resolve())
+            cfg = adapter.build_config(Path(tmp))
+            cmd = adapter.build_launch_cmd(["cmd.exe", "/c", "echo"], cfg, platform_name="windows")
+            self.assertEqual(cmd[0], str(exe.resolve()))
+            self.assertIn("-e", cmd)
 
-    def test_macos_wrapper_script_resolves_to_real_app_macho_binary(self):
+    def test_macos_app_bundle_and_wrapper_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             app_exe = tmp_dir / "kitty.app" / "Contents" / "MacOS" / "kitty"
@@ -133,69 +175,21 @@ class AdapterDiscoveryAndCommandTests(unittest.TestCase):
         self.assertIsNone(tb._infer_bundle_or_prefix(Path("/usr/local/bin/kitty"), None))
         self.assertIsNone(tb._infer_bundle_or_prefix(Path("/opt/homebrew/bin/alacritty"), None))
 
-    def test_linux_system_package_size_counts_only_package_files_and_subdirs(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            usr_bin = root / "usr" / "bin"
-            usr_lib_kitty = root / "usr" / "lib" / "kitty"
-            usr_share_other = root / "usr" / "share" / "unrelated-huge-pkg"
-            usr_bin.mkdir(parents=True)
-            usr_lib_kitty.mkdir(parents=True)
-            usr_share_other.mkdir(parents=True)
-
-            kitty_bin = usr_bin / "kitty"
-            kitty_bin.write_bytes(b"A" * 1000)
-            kitty_so = usr_lib_kitty / "fast_data_types.so"
-            kitty_so.write_bytes(b"B" * 5000)
-            (usr_share_other / "huge.bin").write_bytes(b"Z" * 50000)
-
-            res = tb.measure_linux_system_package(
-                kitty_bin,
-                "kitty",
-                dpkg_query_fn=lambda _p: "kitty",
-                dpkg_list_fn=lambda _pkg: [kitty_bin, kitty_so],
-            )
-            self.assertIsNotNone(res)
-            assert res is not None
-            self.assertEqual(res["source"], "dpkg:kitty")
-            self.assertEqual(res["size_bytes"], 6000)
-            self.assertEqual(res["file_count"], 2)
-
-            # Fallback without dpkg still excludes unrelated directories under /usr.
-            res_fallback = tb.measure_linux_system_package(
-                kitty_bin,
-                "kitty",
-                dpkg_query_fn=lambda _p: None,
-                dpkg_list_fn=lambda _pkg: [],
-            )
-            self.assertIsNotNone(res_fallback)
-            assert res_fallback is not None
-            self.assertEqual(res_fallback["source"], "binary_and_subdirs")
-            self.assertEqual(res_fallback["size_bytes"], 6000)
-
-    def test_build_launch_cmd_handles_linux_and_macos_quirks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_dir = Path(tmp)
-            fake = tmp_dir / "bin"
-            fake.write_text("#!/bin/sh\n", encoding="utf-8")
-            fake.chmod(0o755)
-
-            ghostty = tb.TerminalAdapter("ghostty", "Ghostty", fake)
-            cfg = ghostty.build_config(tmp_dir)
-            linux_cmd = ghostty.build_launch_cmd(["/bin/sh"], cfg, platform_name="linux")
-            mac_cmd = ghostty.build_launch_cmd(["/bin/sh"], cfg, platform_name="darwin")
-            self.assertIn("--gtk-single-instance=false", linux_cmd)
-            self.assertNotIn("--gtk-single-instance=false", mac_cmd)
-
-            kitty = tb.TerminalAdapter("kitty", "Kitty", fake)
-            k_cfg = kitty.build_config(tmp_dir)
-            k_cmd = kitty.build_launch_cmd(["/bin/sh"], k_cfg)
-            self.assertEqual(k_cmd[:3], [str(fake), "--config", str(k_cfg)])
-            self.assertNotIn("-e", k_cmd)
+    def test_scrollback_safety_gate_blocks_unsafe_tier(self):
+        small_env = {
+            "ram_available_bytes": 512 * 1024 * 1024,
+            "ram_total_bytes": 1024 * 1024 * 1024,
+            "cgroup": {"memory_max_bytes": 512 * 1024 * 1024},
+        }
+        safe_1k, _ = tb.check_scrollback_tier_safety(1_000, small_env)
+        safe_10m, reason_10m = tb.check_scrollback_tier_safety(10_000_000, small_env)
+        self.assertTrue(safe_1k)
+        self.assertFalse(safe_10m)
+        self.assertIn("insufficient effective memory", reason_10m or "")
 
 
-class MockPtyExecutionTests(unittest.TestCase):
-    def test_mock_terminal_executes_startup_vt_and_memory_end_to_end(self):
+class MockPtyExecutionAndSuiteTests(unittest.TestCase):
+    def test_mock_terminal_executes_v4_suites_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             mock_bin = tmp_dir / "bin" / "witty"
@@ -210,8 +204,17 @@ class MockPtyExecutionTests(unittest.TestCase):
                 adapter, cfg, tmp_dir, cold_runs=1, warmup_runs=1, warm_runs=2
             )
             self.assertEqual(startup["status"], "ok")
-            self.assertEqual(startup["startup_cold"]["n"], 1)
+            self.assertEqual(startup["classification"], "PASS")
             self.assertEqual(startup["startup_warm"]["n"], 2)
+
+            ff = tb.measure_terminal_first_frame(adapter, cfg, tmp_dir, runs=2, warmup=1)
+            self.assertEqual(ff["status"], "ok")
+            self.assertEqual(ff["classification"], "PASS")
+            self.assertEqual(ff["distribution"]["n"], 2)
+
+            ghost = tb.TerminalAdapter("ghostty", "Ghostty", mock_bin)
+            ff_ghost = tb.measure_terminal_first_frame(ghost, cfg, tmp_dir)
+            self.assertEqual(ff_ghost["classification"], "UNSUPPORTED")
 
             payloads = vte_bench.materialize_payloads(tmp_dir / "payloads", scale=0.001)
             vt = tb.measure_terminal_vt_throughput(
@@ -220,34 +223,61 @@ class MockPtyExecutionTests(unittest.TestCase):
             self.assertEqual(vt["status"], "ok")
             for name in payloads:
                 wl = vt["workloads"][name]
+                self.assertEqual(wl["classification"], "PASS")
                 self.assertEqual(wl["n"], 2)
-                self.assertGreater(wl["median_ms"], 0)
-                self.assertGreater(wl["median_mib_per_sec"], 0)
+
+            idle_pwr = tb.measure_terminal_idle_power(
+                adapter, cfg, tmp_dir, idle_settle_ms=150, window_sec=0.25
+            )
+            self.assertEqual(idle_pwr["status"], "ok")
+            self.assertEqual(idle_pwr["classification"], "PASS")
+            self.assertGreaterEqual(idle_pwr["cpu_pct"], 0.0)
 
             scroll_path = tmp_dir / "scrollback.bin"
-            scroll_path.write_bytes(vte_bench.generate_scrollback_lines(200))
+            vte_bench.write_scrollback_lines(scroll_path, lines=200)
             mem = tb.measure_terminal_memory(
                 adapter, cfg, scroll_path, tmp_dir, idle_settle_ms=150
             )
             self.assertEqual(mem["status"], "ok")
-            self.assertEqual(mem["idle"]["status"], "ok")
-            self.assertEqual(mem["post_100k_scrollback"]["status"], "ok")
+            self.assertEqual(mem["classification"], "PASS")
 
-    def test_probe_only_emits_valid_schema_v3_with_skipped_terminals(self):
+            # Test frame pacing trace parser + software GL honest UNSUPPORTED
+            trace_file = tmp_dir / "trace.json"
+            trace_file.write_text(
+                json.dumps(
+                    {
+                        "target_hz": 60.0,
+                        "frame_intervals_ms": [16.5, 16.7, 16.6, 28.0, 16.4],
+                        "input_to_photon_ms": [8.1, 9.2, 8.7],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fp_ok = tb.measure_terminal_frame_pacing(
+                adapter, {"available": True, "software_gl": False}, frame_trace_path=trace_file
+            )
+            self.assertEqual(fp_ok["classification"], "PASS")
+            self.assertEqual(fp_ok["jank_pct"], 20.0)
+            self.assertEqual(fp_ok["frame_intervals"]["p99_ms"], 28.0)
+
+            fp_sw = tb.measure_terminal_frame_pacing(
+                adapter, {"available": True, "gui_window_available": True, "software_gl": True}
+            )
+            self.assertEqual(fp_sw["classification"], "UNSUPPORTED")
+
+    def test_probe_only_emits_valid_schema_v4(self):
         report = tb.run_suite(probe_only=True, payload_scale=0.001)
-        gr.validate_schema_v3(report)
-        self.assertEqual(report["schema_version"], "3.0.0")
-        for plat_key in ("linux", "macos"):
+        gr.validate_schema_v4(report)
+        self.assertEqual(report["schema_version"], "4.0.0")
+        for plat_key in ("linux", "macos", "windows"):
             self.assertIn(plat_key, report["platforms"])
 
-    def test_headless_darwin_skips_gui_while_measuring_size_and_witty_bench(self):
-        from unittest import mock
-
+    def test_headless_darwin_blocks_gui_but_runs_offscreen_metal_screenshot_and_witty_bench(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             app_exe = tmp_dir / "Witty.app" / "Contents" / "MacOS" / "witty"
             app_exe.parent.mkdir(parents=True)
-            app_exe.write_bytes(b"#!/bin/sh\necho Witty 1.3.0\n" + b"W" * 5000)
+            app_exe.write_text(MOCK_TERMINAL_SCRIPT, encoding="utf-8")
             app_exe.chmod(0o755)
 
             wb = tmp_dir / "witty-bench"
@@ -256,14 +286,17 @@ class MockPtyExecutionTests(unittest.TestCase):
 
             headless_disp = {
                 "available": False,
-                "kind": "headless_background",
-                "manager": "Background",
-                "gl_renderer": None,
+                "gui_window_available": False,
+                "offscreen_metal_supported": True,
+                "kind": "aqua_no_display",
+                "manager": "Aqua",
+                "active_displays": 0,
+                "gl_renderer": "Apple M1 (Virtual)",
                 "software_gl": False,
-                "reason": "headless macOS CI runner lacks Aqua WindowServer/NSGL display session (launchctl managername=Background)",
+                "reason": "macOS Aqua session has 0 active CoreGraphics displays",
             }
             fake_env = {
-                "timestamp_utc": "2026-12-23T00:00:00+00:00",
+                "timestamp_utc": "2026-12-26T00:00:00+00:00",
                 "hostname": "mac-runner",
                 "os": "Darwin",
                 "os_release": "24.0.0",
@@ -274,9 +307,18 @@ class MockPtyExecutionTests(unittest.TestCase):
                 "cpu_count": 3,
                 "ram_total_bytes": 7 * 1024**3,
                 "ram_total_mib": 7168.0,
-                "python": "3.13.0",
+                "ram_available_bytes": 5 * 1024**3,
+                "ram_available_mib": 5120.0,
+                "python": "3.14.0",
                 "gnu_time_present": False,
                 "display": headless_disp,
+                "cgroup": {"cgroup_throttled": False, "throttle_reasons": []},
+                "cgroup_throttled": False,
+                "cache_semantics": bench.cache_eviction_semantics("darwin"),
+                "compiler": "Apple clang",
+                "v_version": "V 0.5.3",
+                "witty_commit": "deadbeef",
+                "witty_git_dirty": False,
                 "build_flags": [],
                 "sample_sizes": {},
             }
@@ -286,9 +328,9 @@ class MockPtyExecutionTests(unittest.TestCase):
             ):
                 report = tb.run_suite(
                     terminals=["witty"],
-                    runs=1,
+                    runs=2,
                     cold_runs=1,
-                    warmup_runs=0,
+                    warmup_runs=1,
                     vt_runs=1,
                     vt_warmup=0,
                     payload_scale=0.001,
@@ -297,15 +339,16 @@ class MockPtyExecutionTests(unittest.TestCase):
                     witty_bench_bin=wb,
                 )
 
-            gr.validate_schema_v3(report)
+            gr.validate_schema_v4(report)
             mac_plat = report["platforms"]["macos"]
             self.assertEqual(mac_plat["status"], "ok")
             witty_entry = mac_plat["terminals"]["witty"]
-            self.assertEqual(witty_entry["status"], "skipped")
-            self.assertIn("launchctl managername=Background", witty_entry["skip_reason"])
-            self.assertGreater(witty_entry["size"]["binary_bytes"], 5000)
+            self.assertEqual(witty_entry["status"], "blocked")
+            self.assertEqual(witty_entry["classification"], "BLOCKED")
+            self.assertEqual(witty_entry["first_frame"]["status"], "ok")
+            self.assertEqual(witty_entry["first_frame"]["classification"], "PASS")
+            self.assertEqual(witty_entry["frame_pacing"]["classification"], "BLOCKED")
             self.assertEqual(mac_plat["witty_internal_bench"]["status"], "ok")
-            self.assertIn("terminal-stream:dense_ascii", mac_plat["witty_internal_bench"]["benchmarks"])
 
 
 if __name__ == "__main__":

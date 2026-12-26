@@ -31,7 +31,7 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 generate_report.py --check
 
-      - name: Verify Action SHA pinning and zero em-dashes
+      - name: Verify Action SHA pinning and zero em/en dashes
         run: |
           python3 - <<'PY'
           import re
@@ -49,9 +49,10 @@ jobs:
               if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
                   continue
               if path.suffix in (".py", ".md", ".yml", ".yaml", ".txt"):
-                  if "\u2014" in path.read_text(encoding="utf-8"):
-                      raise SystemExit(f"Em-dash found in {path}")
-          print("All workflow actions are 40-char SHA pinned and zero em-dashes found.")
+                  text = path.read_text(encoding="utf-8")
+                  if "\u2014" in text or "\u2013" in text:
+                      raise SystemExit(f"Em-dash or en-dash found in {path}")
+          print("All workflow actions are 40-char SHA pinned and zero em/en dashes found.")
           PY
 
       - name: Smoke test bench.py, vte_bench.py, and terminal_bench.py
@@ -66,15 +67,20 @@ jobs:
           from pathlib import Path
 
           b = json.loads(Path("/tmp/ci-bench-smoke.json").read_text(encoding="utf-8"))
-          assert b["schema_version"] == "3.0.0"
+          assert b["schema_version"] == "4.0.0"
           assert b["startup_warm"]["n"] == 3
           assert b["startup_cold"]["n"] == 1
+          assert "p99_ms" in b["startup_warm"]
+          assert "ci95_low_ms" in b["startup_warm"]
+          assert "cgroup" in b["environment"]
 
           t = json.loads(Path("/tmp/ci-term-probe.json").read_text(encoding="utf-8"))
-          assert t["schema_version"] == "3.0.0"
+          assert t["schema_version"] == "4.0.0"
           assert "linux" in t["platforms"]
           assert "macos" in t["platforms"]
+          assert "windows" in t["platforms"]
+          assert "experimental_design" in t["metadata"]
           assert Path("/tmp/ci-term-probe.md").is_file()
           assert Path("/tmp/ci-term-probe.csv").is_file()
-          print("Schema 3.0.0 smoke checks passed.")
+          print("Schema 4.0.0 smoke checks passed.")
           PY

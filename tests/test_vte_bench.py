@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for vte_bench.py (payload determinism and witty-bench runner)."""
+"""Unit tests for vte_bench.py (payload determinism, streaming scrollback, witty-bench)."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ class PayloadDeterminismTests(unittest.TestCase):
             m3 = vte_bench.materialize_payloads(Path(tmp2) / "other", seed=99999, scale=0.01)
             self.assertNotEqual(m1["dense_ascii"]["sha256"], m3["dense_ascii"]["sha256"])
 
-    def test_payload_content_characteristics(self):
+    def test_payload_content_and_streaming_scrollback_matches(self):
         sgr = vte_bench.generate_sgr_color_flood(8192, seed=42)
         self.assertIn(b"\x1b[38;2;", sgr)
         self.assertIn(b";48;5;", sgr)
@@ -51,6 +51,14 @@ class PayloadDeterminismTests(unittest.TestCase):
 
         scroll = vte_bench.generate_scrollback_lines(250, seed=42)
         self.assertEqual(scroll.count(b"\n"), 250)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "scroll.bin"
+            meta = vte_bench.write_scrollback_lines(out_path, lines=250, seed=42, chunk_lines=64)
+            self.assertEqual(meta["lines"], 250)
+            self.assertEqual(meta["bytes"], len(scroll))
+            self.assertEqual(meta["sha256"], hashlib.sha256(scroll).hexdigest())
+            self.assertEqual(out_path.read_bytes(), scroll)
 
 
 class WittyInternalBenchRunnerTests(unittest.TestCase):
@@ -69,6 +77,7 @@ class WittyInternalBenchRunnerTests(unittest.TestCase):
 
             res = vte_bench.run_witty_internal_bench(mock_wb, payloads, runs=2, warmup=1)
             self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["classification"], "PASS")
             for key in (
                 "terminal-stream:dense_ascii",
                 "terminal-parser:dense_ascii",
@@ -78,6 +87,7 @@ class WittyInternalBenchRunnerTests(unittest.TestCase):
             ):
                 self.assertIn(key, res["benchmarks"])
                 self.assertEqual(res["benchmarks"][key]["status"], "ok")
+                self.assertEqual(res["benchmarks"][key]["classification"], "PASS")
                 self.assertEqual(res["benchmarks"][key]["n"], 2)
 
 

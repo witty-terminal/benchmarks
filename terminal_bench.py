@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
-"""Head-to-head terminal benchmark suite (witty, ghostty, kitty, alacritty).
+"""Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty).
 
-Measures on Linux (ubuntu-26.04 under Xvfb + Mesa llvmpipe) and macOS (macos-15):
-  - Startup latency (cold with posix_fadvise on Linux, and warm with >= 10 runs)
-    using a child ready-sentinel timestamp
-  - Live-PTY VT throughput across 4 deterministic payloads (dense_ascii,
-    sgr_color_flood, unicode_grapheme, alt_screen_tui) using trailing DSR
-    (\\033[5n -> \\033[0n) synchronization to separate startup/teardown
-  - Process-tree memory footprint at idle and post-100k-line scrollback
-    (Linux: /proc/<pid>/smaps_rollup Pss/Rss; macOS: unprivileged `ps -o rss=`)
-  - Binary, app bundle/prefix, and tarball sizes
-  - Optional supplementary internal `witty-bench` metrics
-
-Never fabricates metrics: missing terminals or display servers are recorded as
-`status: "skipped"` with an explicit `skip_reason`.
+Measures across Linux, macOS, and Windows (strictly separated per OS):
+  - Counterbalanced / randomized trial blocks with recorded PRNG order_seed & schedule
+  - Cold vs warm startup latency (with posix_fadvise on Linux and documented OS semantics)
+  - First-usable-frame / offscreen Metal screenshot latency (`witty --screenshot`)
+  - Live-PTY VT throughput across 4 deterministic payloads (dense_ascii, sgr_color_flood,
+    unicode_grapheme, alt_screen_tui) using DSR (\\033[5n -> \\033[0n) synchronization
+  - Idle CPU % and context switches / wakeups per second (`idle_power`)
+  - Scrollback scaling from 1k to 10M lines (`scrollback_scaling`) with memory-limit safety gate
+  - Frame pacing & input-to-photon hooks (`frame_pacing`, honest UNSUPPORTED/BLOCKED when absent)
+  - Process-tree memory footprint (Linux smaps_rollup, macOS ps, Windows GetProcessMemoryInfo)
+  - Artifact sizes and supplementary internal `witty-bench` metrics
+  - 10-value explicit classification enum on every record
 """
 
 from __future__ import annotations
@@ -22,15 +21,12 @@ import argparse
 import csv
 import json
 import os
-import select
-import shlex
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
-import termios
 import time
-import tty
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,8 +35,32 @@ import bench
 import vte_bench
 
 TERMINAL_ORDER = ("witty", "ghostty", "kitty", "alacritty")
+DEFAULT_ORDER_SEED = 20260401
+DEFAULT_SCROLLBACK_TIERS = (1_000, 100_000, 1_000_000, 10_000_000)
 
 _CLOCK_HELPER_C = r"""
+#include <stdio.h>
+#include <time.h>
+
+int main(int argc, char **argv) {
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) {
+        return 1;
+    }
+    long long ns = (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+    FILE *out = argc > 1 ? fopen(argv[1], "w") : stdout;
+    if (!out) {
+        return 2;
+    }
+    fprintf(out, "%lld\n", ns);
+    if (argc > 1) {
+        fclose(out);
+    }
+    return 0;
+}
+"""
+
+_CLOCK_HELPER_POSIX_C = r"""
 #include <stdio.h>
 #include <time.h>
 
@@ -65,51 +85,195 @@ int main(int argc, char **argv) {
 _PTY_VT_DRIVER_SCRIPT = r"""
 import json
 import os
-import select
 import sys
-import termios
 import time
-import tty
 from pathlib import Path
 
-
-def _drain_nonblocking(fd: int) -> None:
-    while True:
-        r, _, _ = select.select([fd], [], [], 0.0)
-        if not r:
-            break
-        try:
-            chunk = os.read(fd, 4096)
-        except BlockingIOError:
-            break
-        if not chunk:
-            break
+IS_WIN = sys.platform.startswith("win")
+if not IS_WIN:
+    import select
+    import termios
+    import tty
 
 
-def _wait_dsr(fd: int, timeout_sec: float = 60.0) -> None:
-    deadline = time.monotonic() + timeout_sec
-    buf = bytearray()
-    while time.monotonic() < deadline:
-        remaining = max(0.01, deadline - time.monotonic())
-        r, _, _ = select.select([fd], [], [], min(0.5, remaining))
-        if not r:
-            continue
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            break
-        buf.extend(chunk)
-        if b"\x1b[0n" in buf:
+class _RawConsole:
+    def __init__(self):
+        self.fd = None
+        self.close_fd = False
+        self.old_attrs = None
+        self.win_in = None
+        self.win_out = None
+        self.old_in_mode = None
+        self.old_out_mode = None
+
+    def __enter__(self):
+        if IS_WIN:
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            self.k32 = k32
+            self.win_in = k32.GetStdHandle(-10)
+            self.win_out = k32.GetStdHandle(-11)
+            in_mode = ctypes.c_uint32()
+            out_mode = ctypes.c_uint32()
+            if k32.GetConsoleMode(self.win_in, ctypes.byref(in_mode)):
+                self.old_in_mode = in_mode.value
+                # Raw input + VT input, disable echo/line/processed input
+                new_in = (in_mode.value & ~0x0007) | 0x0200
+                k32.SetConsoleMode(self.win_in, new_in)
+            if k32.GetConsoleMode(self.win_out, ctypes.byref(out_mode)):
+                self.old_out_mode = out_mode.value
+                k32.SetConsoleMode(self.win_out, out_mode.value | 0x0004)
+            self.fd = sys.stdin.fileno()
+            return self
+        self.fd = sys.stdin.fileno() if os.isatty(sys.stdin.fileno()) else os.open("/dev/tty", os.O_RDWR)
+        self.close_fd = self.fd != sys.stdin.fileno()
+        self.old_attrs = termios.tcgetattr(self.fd)
+        tty.setraw(self.fd)
+        return self
+
+    def __exit__(self, *_exc):
+        if IS_WIN:
+            if self.old_in_mode is not None:
+                self.k32.SetConsoleMode(self.win_in, self.old_in_mode)
+            if self.old_out_mode is not None:
+                self.k32.SetConsoleMode(self.win_out, self.old_out_mode)
             return
-    raise TimeoutError(f"timed out waiting for DSR \\x1b[0n; buffered={bytes(buf[-64:])!r}")
+        if self.old_attrs is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old_attrs)
+        if self.close_fd:
+            os.close(self.fd)
+
+    def drain(self):
+        if IS_WIN:
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getch()
+            return
+        while True:
+            r, _, _ = select.select([self.fd], [], [], 0.0)
+            if not r:
+                break
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+
+    def write_all(self, data: bytes):
+        if IS_WIN:
+            out_fd = sys.stdout.fileno()
+            view = memoryview(data)
+            offset = 0
+            while offset < len(data):
+                written = os.write(out_fd, view[offset : min(len(data), offset + 65536)])
+                if written <= 0:
+                    raise OSError("short write 0")
+                offset += written
+            return
+        view = memoryview(data)
+        offset = 0
+        total = len(data)
+        while offset < total:
+            end = min(total, offset + 65536)
+            try:
+                written = os.write(self.fd, view[offset:end])
+            except BlockingIOError:
+                select.select([], [self.fd], [], 0.5)
+                continue
+            if written <= 0:
+                raise OSError("short write 0 to PTY")
+            offset += written
+
+    def wait_dsr(self, timeout_sec: float = 60.0):
+        deadline = time.monotonic() + timeout_sec
+        buf = bytearray()
+        if IS_WIN:
+            import msvcrt
+            while time.monotonic() < deadline:
+                if msvcrt.kbhit():
+                    buf.extend(msvcrt.getch())
+                    if b"\x1b[0n" in buf:
+                        return
+                else:
+                    time.sleep(0.002)
+            raise TimeoutError(f"timed out waiting for DSR \\x1b[0n; buffered={bytes(buf[-64:])!r}")
+        while time.monotonic() < deadline:
+            remaining = max(0.01, deadline - time.monotonic())
+            r, _, _ = select.select([self.fd], [], [], min(0.5, remaining))
+            if not r:
+                continue
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\x1b[0n" in buf:
+                return
+        raise TimeoutError(f"timed out waiting for DSR \\x1b[0n; buffered={bytes(buf[-64:])!r}")
+
+
+def main() -> int:
+    manifest_path = Path(sys.argv[1])
+    out_path = Path(sys.argv[2])
+    runs = int(sys.argv[3])
+    warmup = int(sys.argv[4])
+    payloads = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    with _RawConsole() as con:
+        con.drain()
+        con.write_all(b"\x1b[5n")
+        con.wait_dsr(timeout_sec=30.0)
+
+        results = {}
+        for name, meta in payloads.items():
+            payload = Path(meta["path"]).read_bytes()
+            samples_ms = []
+            for idx in range(warmup + runs):
+                con.drain()
+                con.write_all(b"\x1b[?1049l\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[5n")
+                con.wait_dsr(timeout_sec=30.0)
+
+                t0 = time.perf_counter()
+                con.write_all(payload)
+                con.write_all(b"\x1b[5n")
+                con.wait_dsr(timeout_sec=120.0)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if idx >= warmup:
+                    samples_ms.append(elapsed_ms)
+            results[name] = samples_ms
+        out_path.write_text(json.dumps({"samples_ms": results}), encoding="utf-8")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+_PTY_MEMORY_DRIVER_SCRIPT = r"""
+import os
+import sys
+import time
+from pathlib import Path
+
+IS_WIN = sys.platform.startswith("win")
+if not IS_WIN:
+    import select
+    import termios
+    import tty
 
 
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     offset = 0
-    chunk_size = 65536
     total = len(data)
     while offset < total:
-        end = min(total, offset + chunk_size)
+        end = min(total, offset + 65536)
+        if IS_WIN:
+            written = os.write(fd, view[offset:end])
+            if written <= 0:
+                raise OSError("short write 0")
+            offset += written
+            continue
         try:
             written = os.write(fd, view[offset:end])
         except BlockingIOError:
@@ -120,64 +284,19 @@ def _write_all(fd: int, data: bytes) -> None:
         offset += written
 
 
-def main() -> int:
-    manifest_path = Path(sys.argv[1])
-    out_path = Path(sys.argv[2])
-    runs = int(sys.argv[3])
-    warmup = int(sys.argv[4])
-    payloads = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-    tty_fd = sys.stdin.fileno() if os.isatty(sys.stdin.fileno()) else os.open("/dev/tty", os.O_RDWR)
-    close_tty = tty_fd != sys.stdin.fileno()
-    old_attrs = termios.tcgetattr(tty_fd)
-    try:
-        tty.setraw(tty_fd)
-        _drain_nonblocking(tty_fd)
-        _write_all(tty_fd, b"\x1b[5n")
-        _wait_dsr(tty_fd, timeout_sec=30.0)
-
-        results = {}
-        for name, meta in payloads.items():
-            payload = Path(meta["path"]).read_bytes()
-            samples_ms = []
-            for idx in range(warmup + runs):
-                _drain_nonblocking(tty_fd)
-                _write_all(tty_fd, b"\x1b[?1049l\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[5n")
-                _wait_dsr(tty_fd, timeout_sec=30.0)
-
-                t0 = time.perf_counter()
-                _write_all(tty_fd, payload)
-                _write_all(tty_fd, b"\x1b[5n")
-                _wait_dsr(tty_fd, timeout_sec=120.0)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                if idx >= warmup:
-                    samples_ms.append(elapsed_ms)
-            results[name] = samples_ms
-        out_path.write_text(json.dumps({"samples_ms": results}), encoding="utf-8")
-        return 0
-    finally:
-        termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_attrs)
-        if close_tty:
-            os.close(tty_fd)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-"""
-
-_PTY_MEMORY_DRIVER_SCRIPT = r"""
-import os
-import select
-import sys
-import termios
-import time
-import tty
-from pathlib import Path
-
-
 def _wait_dsr(fd: int, timeout_sec: float = 30.0) -> None:
     deadline = time.monotonic() + timeout_sec
     buf = bytearray()
+    if IS_WIN:
+        import msvcrt
+        while time.monotonic() < deadline:
+            if msvcrt.kbhit():
+                buf.extend(msvcrt.getch())
+                if b"\x1b[0n" in buf:
+                    return
+            else:
+                time.sleep(0.002)
+        raise TimeoutError("timed out waiting for DSR \\x1b[0n")
     while time.monotonic() < deadline:
         r, _, _ = select.select([fd], [], [], 0.25)
         if not r:
@@ -191,22 +310,6 @@ def _wait_dsr(fd: int, timeout_sec: float = 30.0) -> None:
     raise TimeoutError("timed out waiting for DSR \\x1b[0n")
 
 
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    offset = 0
-    total = len(data)
-    while offset < total:
-        end = min(total, offset + 65536)
-        try:
-            written = os.write(fd, view[offset:end])
-        except BlockingIOError:
-            select.select([], [fd], [], 0.5)
-            continue
-        if written <= 0:
-            raise OSError("short write 0 to PTY")
-        offset += written
-
-
 def main() -> int:
     work_dir = Path(sys.argv[1])
     scrollback_path = Path(sys.argv[2])
@@ -217,13 +320,35 @@ def main() -> int:
     scroll_ready = work_dir / "scroll.ready"
     done_flag = work_dir / "done.flag"
 
-    tty_fd = sys.stdin.fileno() if os.isatty(sys.stdin.fileno()) else os.open("/dev/tty", os.O_RDWR)
-    close_tty = tty_fd != sys.stdin.fileno()
-    old_attrs = termios.tcgetattr(tty_fd)
+    if IS_WIN:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        win_in = k32.GetStdHandle(-10)
+        win_out = k32.GetStdHandle(-11)
+        in_mode = ctypes.c_uint32()
+        out_mode = ctypes.c_uint32()
+        old_in = None
+        old_out = None
+        if k32.GetConsoleMode(win_in, ctypes.byref(in_mode)):
+            old_in = in_mode.value
+            k32.SetConsoleMode(win_in, (in_mode.value & ~0x0007) | 0x0200)
+        if k32.GetConsoleMode(win_out, ctypes.byref(out_mode)):
+            old_out = out_mode.value
+            k32.SetConsoleMode(win_out, out_mode.value | 0x0004)
+        in_fd = sys.stdin.fileno()
+        out_fd = sys.stdout.fileno()
+        close_tty = False
+        old_attrs = None
+    else:
+        in_fd = sys.stdin.fileno() if os.isatty(sys.stdin.fileno()) else os.open("/dev/tty", os.O_RDWR)
+        out_fd = in_fd
+        close_tty = in_fd != sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(in_fd)
+        tty.setraw(in_fd)
+
     try:
-        tty.setraw(tty_fd)
-        _write_all(tty_fd, b"\x1b[5n")
-        _wait_dsr(tty_fd)
+        _write_all(out_fd, b"\x1b[5n")
+        _wait_dsr(in_fd)
         time.sleep(max(0.1, idle_settle_ms / 1000.0))
         idle_ready.write_text("ready\n", encoding="utf-8")
 
@@ -231,21 +356,56 @@ def main() -> int:
         while not go_scroll.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
 
-        data = scrollback_path.read_bytes()
-        _write_all(tty_fd, data)
-        _write_all(tty_fd, b"\x1b[5n")
-        _wait_dsr(tty_fd, timeout_sec=120.0)
-        time.sleep(0.5)
-        scroll_ready.write_text("ready\n", encoding="utf-8")
+        t0 = time.perf_counter()
+        with scrollback_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                _write_all(out_fd, chunk)
+        _write_all(out_fd, b"\x1b[5n")
+        _wait_dsr(in_fd, timeout_sec=300.0)
+        drain_ms = (time.perf_counter() - t0) * 1000.0
+        time.sleep(0.3)
+        scroll_ready.write_text(f"{drain_ms:.3f}\n", encoding="utf-8")
 
         deadline = time.monotonic() + 30.0
         while not done_flag.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         return 0
     finally:
-        termios.tcsetattr(tty_fd, termios.TCSADRAIN, old_attrs)
-        if close_tty:
-            os.close(tty_fd)
+        if IS_WIN:
+            if old_in is not None:
+                k32.SetConsoleMode(win_in, old_in)
+            if old_out is not None:
+                k32.SetConsoleMode(win_out, old_out)
+        else:
+            termios.tcsetattr(in_fd, termios.TCSADRAIN, old_attrs)
+            if close_tty:
+                os.close(in_fd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+_PTY_IDLE_DRIVER_SCRIPT = r"""
+import sys
+import time
+from pathlib import Path
+
+
+def main() -> int:
+    work_dir = Path(sys.argv[1])
+    settle_ms = int(sys.argv[2])
+    ready_flag = work_dir / "idle_power.ready"
+    done_flag = work_dir / "idle_power.done"
+    time.sleep(max(0.1, settle_ms / 1000.0))
+    ready_flag.write_text("ready\n", encoding="utf-8")
+    deadline = time.monotonic() + 60.0
+    while not done_flag.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    return 0
 
 
 if __name__ == "__main__":
@@ -257,6 +417,39 @@ def monotonic_now_ns() -> int:
     if hasattr(time, "clock_gettime_ns") and hasattr(time, "CLOCK_MONOTONIC"):
         return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
     return time.monotonic_ns()
+
+
+def generate_counterbalanced_schedule(
+    terminals: list[str],
+    blocks: int,
+    *,
+    seed: int = DEFAULT_ORDER_SEED,
+    phase: str = "trial",
+) -> list[dict[str, Any]]:
+    """Generate a deterministic counterbalanced Latin-square terminal order per block."""
+    if not terminals or blocks <= 0:
+        return []
+    rng = random.Random(seed)
+    base = list(terminals)
+    rng.shuffle(base)
+    k = len(base)
+    schedule: list[dict[str, Any]] = []
+    block_idx = 0
+    while block_idx < blocks:
+        cycle_rows = [base[shift:] + base[:shift] for shift in range(k)]
+        rng.shuffle(cycle_rows)
+        for row in cycle_rows:
+            if block_idx >= blocks:
+                break
+            schedule.append(
+                {
+                    "block": block_idx,
+                    "phase": phase,
+                    "order": list(row),
+                }
+            )
+            block_idx += 1
+    return schedule
 
 
 @dataclass
@@ -272,9 +465,21 @@ class TerminalAdapter:
     version: str | None = None
     skip_reason: str | None = None
 
-    def build_config(self, work_dir: Path, cols: int = 120, rows: int = 40) -> Path:
+    def supports_screenshot(self, platform_name: str | None = None) -> bool:
+        """Return True if the terminal has a verified offscreen/headless screenshot CLI."""
+        _ = platform_name
+        return self.terminal_id == "witty"
+
+    def build_config(
+        self,
+        work_dir: Path,
+        cols: int = 120,
+        rows: int = 40,
+        *,
+        scrollback_lines: int = 100_000,
+    ) -> Path:
         if self.terminal_id in ("witty", "ghostty"):
-            cfg = work_dir / f"{self.terminal_id}.conf"
+            cfg = work_dir / f"{self.terminal_id}-{scrollback_lines}.conf"
             cfg.write_text(
                 "\n".join(
                     [
@@ -283,7 +488,8 @@ class TerminalAdapter:
                         "confirm-close-surface = false",
                         "quit-after-last-window-closed = true",
                         "shell-integration = none",
-                        "scrollback-limit = 10000000",
+                        "cursor-style-blink = false",
+                        f"scrollback-limit = {max(1000, scrollback_lines)}",
                         "",
                     ]
                 ),
@@ -291,7 +497,7 @@ class TerminalAdapter:
             )
             return cfg
         if self.terminal_id == "kitty":
-            cfg = work_dir / "kitty.conf"
+            cfg = work_dir / f"kitty-{scrollback_lines}.conf"
             cfg.write_text(
                 "\n".join(
                     [
@@ -299,8 +505,9 @@ class TerminalAdapter:
                         f"initial_window_width {cols}c",
                         f"initial_window_height {rows}c",
                         "confirm_os_window_close 0",
-                        "scrollback_lines 100000",
+                        f"scrollback_lines {max(1000, scrollback_lines)}",
                         "shell_integration disabled",
+                        "cursor_blink_interval 0",
                         "",
                     ]
                 ),
@@ -308,7 +515,7 @@ class TerminalAdapter:
             )
             return cfg
         if self.terminal_id == "alacritty":
-            cfg = work_dir / "alacritty.toml"
+            cfg = work_dir / f"alacritty-{scrollback_lines}.toml"
             cfg.write_text(
                 "\n".join(
                     [
@@ -317,7 +524,7 @@ class TerminalAdapter:
                         f"lines = {rows}",
                         "",
                         "[scrolling]",
-                        "history = 100000",
+                        f"history = {min(100_000, max(1000, scrollback_lines))}",
                         "",
                     ]
                 ),
@@ -335,7 +542,7 @@ class TerminalAdapter:
     ) -> list[str]:
         if self.binary_path is None:
             raise RuntimeError(f"{self.terminal_id} binary missing")
-        plat = platform_name or sys.platform
+        plat = (platform_name or sys.platform).lower()
         exe = str(self.binary_path)
         if self.terminal_id == "witty":
             return [
@@ -361,12 +568,50 @@ class TerminalAdapter:
             return [exe, "--config-file", str(config_path), "-e", *child_cmd]
         raise ValueError(f"unsupported terminal_id {self.terminal_id}")
 
+    def build_screenshot_cmd(
+        self,
+        png_path: Path,
+        child_cmd: list[str],
+        config_path: Path,
+        *,
+        platform_name: str | None = None,
+    ) -> list[str]:
+        if not self.supports_screenshot(platform_name):
+            raise RuntimeError(f"{self.terminal_id} does not support --screenshot")
+        if self.binary_path is None:
+            raise RuntimeError(f"{self.terminal_id} binary missing")
+        return [
+            str(self.binary_path),
+            "--config-default-files=false",
+            f"--config-file={config_path}",
+            f"--screenshot={png_path}",
+            "-e",
+            *child_cmd,
+        ]
+
 
 def _macos_app_candidates(app_name: str, exe_name: str) -> list[Path]:
     return [
         Path(f"/Applications/{app_name}.app/Contents/MacOS/{exe_name}"),
         Path.home() / "Applications" / f"{app_name}.app" / "Contents" / "MacOS" / exe_name,
     ]
+
+
+def _windows_app_candidates(terminal_id: str) -> list[Path]:
+    cands: list[Path] = []
+    prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+    local = os.environ.get("LOCALAPPDATA", "")
+    mapping = {
+        "witty": [Path(prog) / "Witty" / "bin" / "witty.exe"],
+        "alacritty": [Path(prog) / "Alacritty" / "alacritty.exe"],
+        "kitty": [],
+        "ghostty": [],
+    }
+    cands.extend(mapping.get(terminal_id, []))
+    if local:
+        cands.append(Path(local) / terminal_id.capitalize() / f"{terminal_id}.exe")
+        cands.append(Path(local) / "Programs" / terminal_id.capitalize() / f"{terminal_id}.exe")
+    return cands
 
 
 _SHARED_SYSTEM_PREFIXES = frozenset(
@@ -410,7 +655,6 @@ def _dpkg_query_package(binary_path: Path) -> str | None:
             check=False,
         )
         if res.returncode != 0:
-            # Also try the non-resolved symlink path (e.g. /usr/bin/alacritty)
             return None
         first = res.stdout.strip().splitlines()[0]
         if ":" in first:
@@ -492,6 +736,7 @@ def measure_linux_system_package(
 
 
 def _read_version(binary_path: Path, terminal_id: str) -> str | None:
+    _ = terminal_id
     try:
         res = subprocess.run(
             [str(binary_path), "--version"],
@@ -543,9 +788,12 @@ def discover_terminal(
     which_fn: Any = None,
     platform_name: str | None = None,
     macos_app_candidates_fn: Any = None,
+    windows_app_candidates_fn: Any = None,
 ) -> TerminalAdapter:
-    """Discover a terminal executable and bundle/prefix across Linux and macOS."""
-    plat = platform_name or sys.platform
+    """Discover a terminal executable and bundle/prefix across Linux, macOS, and Windows."""
+    plat = (platform_name or sys.platform).lower()
+    if plat == "win32":
+        plat = "windows"
     resolver = which_fn or shutil.which
     display_names = {
         "witty": "Witty",
@@ -564,6 +812,11 @@ def discover_terminal(
     app_cands = (
         (macos_app_candidates_fn or _macos_app_candidates)(app_name, exe_name)
         if plat == "darwin"
+        else []
+    )
+    win_cands = (
+        (windows_app_candidates_fn or _windows_app_candidates)(terminal_id)
+        if plat == "windows"
         else []
     )
 
@@ -593,8 +846,16 @@ def discover_terminal(
                     raw_path = cand
                     resolved = cand.resolve()
                     break
+        if resolved is None and plat == "windows":
+            for cand in win_cands:
+                if cand.is_file():
+                    raw_path = cand
+                    resolved = cand.resolve()
+                    break
         if resolved is None:
-            found = resolver(terminal_id)
+            found = resolver(f"{terminal_id}.exe" if plat == "windows" else terminal_id) or resolver(
+                terminal_id
+            )
             if found:
                 raw_path = Path(found)
                 resolved = raw_path.resolve()
@@ -626,10 +887,13 @@ def discover_terminal(
 
 
 def _prepare_clock_helper(work_dir: Path) -> list[str]:
-    """Compile a tiny CLOCK_MONOTONIC sentinel writer if a C compiler exists, else Python."""
+    """Compile a tiny monotonic sentinel writer if a C compiler exists, else Python."""
+    is_win = sys.platform.startswith("win")
     c_file = work_dir / "clock_ns.c"
-    bin_file = work_dir / "clock_ns"
-    c_file.write_text(_CLOCK_HELPER_C, encoding="utf-8")
+    bin_file = work_dir / ("clock_ns.exe" if is_win else "clock_ns")
+    if bin_file.is_file():
+        return [str(bin_file)]
+    c_file.write_text(_CLOCK_HELPER_C if is_win else _CLOCK_HELPER_POSIX_C, encoding="utf-8")
     cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
     if cc:
         res = subprocess.run(
@@ -654,7 +918,7 @@ def _prepare_clock_helper(work_dir: Path) -> list[str]:
 
 
 def measure_terminal_size(adapter: TerminalAdapter) -> dict[str, Any]:
-    """Measure binary, bundle/prefix (or Linux package footprint), and tarball sizes."""
+    """Measure binary, bundle/prefix (or Linux package footprint), and tarball/archive sizes."""
     assert adapter.binary_path is not None
     bin_art = bench.measure_artifact(adapter.binary_path)
     prefix_art = (
@@ -697,7 +961,9 @@ def measure_terminal_size(adapter: TerminalAdapter) -> dict[str, Any]:
         "binary_bytes": bin_art["size_bytes"],
         "binary_mib": bin_art["size_mib"],
         "binary_sha256": bin_art["sha256"],
-        "bundle_or_prefix_path": str(adapter.bundle_or_prefix_path) if adapter.bundle_or_prefix_path else None,
+        "bundle_or_prefix_path": (
+            str(adapter.bundle_or_prefix_path) if adapter.bundle_or_prefix_path else None
+        ),
         "bundle_or_prefix_source": bundle_source,
         "bundle_or_prefix_bytes": bundle_bytes,
         "bundle_or_prefix_mib": bundle_mib,
@@ -705,6 +971,49 @@ def measure_terminal_size(adapter: TerminalAdapter) -> dict[str, Any]:
         "tarball_bytes": tar_art["size_bytes"] if tar_art else None,
         "tarball_mib": tar_art["size_mib"] if tar_art else None,
     }
+
+
+def _run_startup_once(
+    adapter: TerminalAdapter,
+    config_path: Path,
+    clock_cmd: list[str],
+    sentinel: Path,
+    target_paths: list[Path],
+    *,
+    drop_cache: bool,
+    timeout_sec: float = 30.0,
+) -> tuple[float | None, float, dict[str, Any] | None]:
+    assert adapter.binary_path is not None
+    if sentinel.exists():
+        sentinel.unlink()
+    cache_eviction: dict[str, Any] | None = None
+    if drop_cache and target_paths:
+        cache_eviction = bench.drop_file_page_cache(target_paths)
+
+    child_cmd = [*clock_cmd, str(sentinel)]
+    cmd = adapter.build_launch_cmd(child_cmd, config_path)
+    t0_ns = monotonic_now_ns()
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        _, stderr_bytes = proc.communicate(timeout=timeout_sec)
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise TimeoutError(f"{adapter.terminal_id} startup timed out after {timeout_sec}s")
+    t_exit_ns = monotonic_now_ns()
+    if rc != 0:
+        err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()[:240]
+        raise RuntimeError(f"{adapter.terminal_id} exited {rc}: {err_msg}")
+    lifecycle_ms = (t_exit_ns - t0_ns) / 1e6
+    ready_ms: float | None = None
+    if sentinel.is_file():
+        txt = sentinel.read_text(encoding="utf-8").strip()
+        if txt.isdigit():
+            t_ready_ns = int(txt)
+            if t_ready_ns >= t0_ns:
+                ready_ms = (t_ready_ns - t0_ns) / 1e6
+    return ready_ms, lifecycle_ms, cache_eviction
 
 
 def measure_terminal_startup(
@@ -717,68 +1026,58 @@ def measure_terminal_startup(
     warm_runs: int = 10,
     timeout_sec: float = 30.0,
 ) -> dict[str, Any]:
-    """Measure cold and warm startup latency via child-shell ready sentinel timestamping."""
+    """Measure cold and warm startup latency via child ready-sentinel timestamping."""
     assert adapter.binary_path is not None
     clock_cmd = _prepare_clock_helper(work_dir)
-    clock_shell_cmd = f'{shlex.join(clock_cmd)} "$1"'
     target_paths = bench.resolve_binary_and_libs(adapter.binary_path)
     cache_eviction: dict[str, Any] | None = None
-
-    def _run_once(tag: str, drop_cache: bool) -> tuple[float | None, float, int]:
-        nonlocal cache_eviction
-        sentinel = work_dir / f"sentinel-{tag}.txt"
-        if sentinel.exists():
-            sentinel.unlink()
-        if drop_cache and target_paths:
-            cache_eviction = bench.drop_file_page_cache(target_paths)
-        child_cmd = ["/bin/sh", "-c", clock_shell_cmd, "bench-ready", str(sentinel)]
-        cmd = adapter.build_launch_cmd(child_cmd, config_path)
-        t0_ns = monotonic_now_ns()
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            _, stderr_bytes = proc.communicate(timeout=timeout_sec)
-            rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise TimeoutError(f"{adapter.terminal_id} startup timed out after {timeout_sec}s")
-        t_exit_ns = monotonic_now_ns()
-        if rc != 0:
-            err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()[:240]
-            raise RuntimeError(f"{adapter.terminal_id} exited {rc}: {err_msg}")
-        lifecycle_ms = (t_exit_ns - t0_ns) / 1e6
-        ready_ms: float | None = None
-        if sentinel.is_file():
-            txt = sentinel.read_text(encoding="utf-8").strip()
-            if txt.isdigit():
-                t_ready_ns = int(txt)
-                if t_ready_ns >= t0_ns:
-                    ready_ms = (t_ready_ns - t0_ns) / 1e6
-        return ready_ms, lifecycle_ms, rc
 
     cold_ready_ms: list[float] = []
     cold_lifecycle_ms: list[float] = []
     for i in range(max(0, cold_runs)):
-        r_ms, l_ms, _ = _run_once(f"cold-{i}", drop_cache=True)
+        r_ms, l_ms, cev = _run_startup_once(
+            adapter,
+            config_path,
+            clock_cmd,
+            work_dir / f"sentinel-{adapter.terminal_id}-cold-{i}.txt",
+            target_paths,
+            drop_cache=True,
+            timeout_sec=timeout_sec,
+        )
+        if cev is not None:
+            cache_eviction = cev
         cold_ready_ms.append(r_ms if r_ms is not None else l_ms)
         cold_lifecycle_ms.append(l_ms)
 
     for i in range(max(0, warmup_runs)):
-        _run_once(f"warmup-{i}", drop_cache=False)
+        _run_startup_once(
+            adapter,
+            config_path,
+            clock_cmd,
+            work_dir / f"sentinel-{adapter.terminal_id}-warmup-{i}.txt",
+            target_paths,
+            drop_cache=False,
+            timeout_sec=timeout_sec,
+        )
 
     warm_ready_ms: list[float] = []
     warm_lifecycle_ms: list[float] = []
     for i in range(max(0, warm_runs)):
-        r_ms, l_ms, _ = _run_once(f"warm-{i}", drop_cache=False)
+        r_ms, l_ms, _ = _run_startup_once(
+            adapter,
+            config_path,
+            clock_cmd,
+            work_dir / f"sentinel-{adapter.terminal_id}-warm-{i}.txt",
+            target_paths,
+            drop_cache=False,
+            timeout_sec=timeout_sec,
+        )
         warm_ready_ms.append(r_ms if r_ms is not None else l_ms)
         warm_lifecycle_ms.append(l_ms)
 
     return {
         "status": "ok",
+        "classification": bench.Classification.PASS.value,
         "method": "child_ready_sentinel_clock_monotonic",
         "cache_eviction": cache_eviction,
         "startup_cold": bench.summarize_ms(cold_ready_ms),
@@ -786,6 +1085,149 @@ def measure_terminal_startup(
         "startup_cold_lifecycle": bench.summarize_ms(cold_lifecycle_ms),
         "startup_warm_lifecycle": bench.summarize_ms(warm_lifecycle_ms),
     }
+
+
+def _classify_startup_exception(exc: Exception, plat_key: str) -> tuple[str, str, str]:
+    err_text = str(exc)
+    is_headless_nsgl = plat_key == "macos" and (
+        "NSGL: Failed to find a suitable pixel format" in err_text
+        or "timed out" in err_text
+        or "WindowServer" in err_text
+    )
+    if is_headless_nsgl:
+        return (
+            "blocked",
+            bench.Classification.BLOCKED.value,
+            f"headless macOS WindowServer/NSGL unavailable: {err_text}",
+        )
+    return ("failed", bench.Classification.FAIL.value, err_text)
+
+
+def measure_interleaved_startup(
+    adapters: dict[str, TerminalAdapter],
+    configs: dict[str, Path],
+    work_dir: Path,
+    *,
+    plat_key: str,
+    cold_runs: int = 1,
+    warmup_runs: int = 1,
+    warm_runs: int = 10,
+    order_seed: int = DEFAULT_ORDER_SEED,
+    timeout_sec: float = 30.0,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Run cold and warm startup trials interleaved in counterbalanced trial blocks."""
+    clock_cmd = _prepare_clock_helper(work_dir)
+    active_ids = [tid for tid, ad in adapters.items() if ad.binary_path is not None]
+    target_paths_map = {
+        tid: bench.resolve_binary_and_libs(adapters[tid].binary_path)  # type: ignore[arg-type]
+        for tid in active_ids
+    }
+
+    cold_ready: dict[str, list[float]] = {tid: [] for tid in active_ids}
+    cold_life: dict[str, list[float]] = {tid: [] for tid in active_ids}
+    warm_ready: dict[str, list[float]] = {tid: [] for tid in active_ids}
+    warm_life: dict[str, list[float]] = {tid: [] for tid in active_ids}
+    cache_eviction: dict[str, dict[str, Any] | None] = {tid: None for tid in active_ids}
+    failures: dict[str, tuple[str, str, str]] = {}
+    schedule_records: list[dict[str, Any]] = []
+
+    # Cold blocks in counterbalanced order
+    cold_sched = generate_counterbalanced_schedule(
+        active_ids, max(0, cold_runs), seed=order_seed ^ 0x101, phase="startup_cold"
+    )
+    schedule_records.extend(cold_sched)
+    for blk in cold_sched:
+        for tid in blk["order"]:
+            if tid in failures:
+                continue
+            try:
+                r_ms, l_ms, cev = _run_startup_once(
+                    adapters[tid],
+                    configs[tid],
+                    clock_cmd,
+                    work_dir / f"sentinel-{tid}-cold-{blk['block']}.txt",
+                    target_paths_map[tid],
+                    drop_cache=True,
+                    timeout_sec=timeout_sec,
+                )
+                if cev is not None:
+                    cache_eviction[tid] = cev
+                cold_ready[tid].append(r_ms if r_ms is not None else l_ms)
+                cold_life[tid].append(l_ms)
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                failures[tid] = _classify_startup_exception(exc, plat_key)
+
+    # Warmup blocks
+    warmup_sched = generate_counterbalanced_schedule(
+        active_ids, max(0, warmup_runs), seed=order_seed ^ 0x202, phase="startup_warmup"
+    )
+    for blk in warmup_sched:
+        for tid in blk["order"]:
+            if tid in failures:
+                continue
+            try:
+                _run_startup_once(
+                    adapters[tid],
+                    configs[tid],
+                    clock_cmd,
+                    work_dir / f"sentinel-{tid}-warmup-{blk['block']}.txt",
+                    target_paths_map[tid],
+                    drop_cache=False,
+                    timeout_sec=timeout_sec,
+                )
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                failures[tid] = _classify_startup_exception(exc, plat_key)
+
+    # Warm blocks in counterbalanced order
+    warm_sched = generate_counterbalanced_schedule(
+        active_ids, max(0, warm_runs), seed=order_seed ^ 0x303, phase="startup_warm"
+    )
+    schedule_records.extend(warm_sched)
+    for blk in warm_sched:
+        for tid in blk["order"]:
+            if tid in failures:
+                continue
+            try:
+                r_ms, l_ms, _ = _run_startup_once(
+                    adapters[tid],
+                    configs[tid],
+                    clock_cmd,
+                    work_dir / f"sentinel-{tid}-warm-{blk['block']}.txt",
+                    target_paths_map[tid],
+                    drop_cache=False,
+                    timeout_sec=timeout_sec,
+                )
+                warm_ready[tid].append(r_ms if r_ms is not None else l_ms)
+                warm_life[tid].append(l_ms)
+            except (RuntimeError, TimeoutError, OSError) as exc:
+                failures[tid] = _classify_startup_exception(exc, plat_key)
+
+    results: dict[str, dict[str, Any]] = {}
+    for tid in active_ids:
+        if tid in failures:
+            st, cls_val, reason = failures[tid]
+            results[tid] = {
+                "status": st,
+                "classification": cls_val,
+                "skip_reason": reason,
+                "startup_cold": bench.summarize_ms([]),
+                "startup_warm": bench.summarize_ms([]),
+                "startup_cold_lifecycle": bench.summarize_ms([]),
+                "startup_warm_lifecycle": bench.summarize_ms([]),
+                "cache_eviction": cache_eviction[tid],
+            }
+        else:
+            results[tid] = {
+                "status": "ok",
+                "classification": bench.Classification.PASS.value,
+                "method": "interleaved_counterbalanced_ready_sentinel",
+                "cache_eviction": cache_eviction[tid],
+                "startup_cold": bench.summarize_ms(cold_ready[tid]),
+                "startup_warm": bench.summarize_ms(warm_ready[tid]),
+                "startup_cold_lifecycle": bench.summarize_ms(cold_life[tid]),
+                "startup_warm_lifecycle": bench.summarize_ms(warm_life[tid]),
+            }
+    return results, schedule_records
 
 
 def measure_terminal_vt_throughput(
@@ -816,18 +1258,27 @@ def measure_terminal_vt_throughput(
         str(warmup),
     ]
     cmd = adapter.build_launch_cmd(child_cmd, config_path)
-    res = subprocess.run(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "failed",
+            "classification": bench.Classification.FAIL.value,
+            "skip_reason": f"vt_throughput timed out after {timeout_sec}s",
+            "workloads": {},
+        }
     if res.returncode != 0 or not out_file.is_file():
         err_msg = (res.stderr or "").strip()[:240]
         return {
             "status": "failed",
+            "classification": bench.Classification.FAIL.value,
             "skip_reason": f"vt_throughput driver exited {res.returncode}: {err_msg}",
             "workloads": {},
         }
@@ -843,7 +1294,13 @@ def measure_terminal_vt_throughput(
             mib_per_sec = round(
                 (meta["bytes"] / (1024 * 1024)) / (summary["median_ms"] / 1000.0), 3
             )
+        cls = (
+            bench.Classification.PASS.value
+            if summary["n"] > 0
+            else bench.Classification.INVALID_MEASUREMENT.value
+        )
         workloads[name] = {
+            "classification": cls,
             "bytes": meta["bytes"],
             "mib": meta["mib"],
             "sha256": meta["sha256"],
@@ -853,6 +1310,7 @@ def measure_terminal_vt_throughput(
 
     return {
         "status": "ok",
+        "classification": bench.Classification.PASS.value,
         "method": "live_pty_dsr_5n_sync",
         "workloads": workloads,
     }
@@ -867,8 +1325,8 @@ def measure_terminal_memory(
     idle_settle_ms: int = 1200,
     timeout_sec: float = 120.0,
 ) -> dict[str, Any]:
-    """Measure idle and post-100k-line scrollback process-tree memory footprint."""
-    mem_dir = work_dir / f"mem_{adapter.terminal_id}"
+    """Measure idle and post-scrollback process-tree memory footprint."""
+    mem_dir = work_dir / f"mem_{adapter.terminal_id}_{scrollback_path.stem}"
     mem_dir.mkdir(parents=True, exist_ok=True)
     driver = work_dir / "pty_memory_driver.py"
     driver.write_text(_PTY_MEMORY_DRIVER_SCRIPT, encoding="utf-8")
@@ -890,6 +1348,7 @@ def measure_terminal_memory(
     ]
     cmd = adapter.build_launch_cmd(child_cmd, config_path)
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    drain_ms: float | None = None
     try:
         deadline = time.monotonic() + timeout_sec
         while not idle_ready.exists() and proc.poll() is None and time.monotonic() < deadline:
@@ -897,6 +1356,7 @@ def measure_terminal_memory(
         if not idle_ready.exists():
             return {
                 "status": "failed",
+                "classification": bench.Classification.FAIL.value,
                 "skip_reason": f"{adapter.terminal_id} did not reach idle_ready (rc={proc.poll()})",
                 "idle": None,
                 "post_100k_scrollback": None,
@@ -904,15 +1364,21 @@ def measure_terminal_memory(
         idle_snap = bench.sample_process_tree(proc.pid)
         go_scroll.write_text("go\n", encoding="utf-8")
 
-        while not scroll_ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+        deadline_scroll = time.monotonic() + max(timeout_sec, 180.0)
+        while not scroll_ready.exists() and proc.poll() is None and time.monotonic() < deadline_scroll:
             time.sleep(0.05)
         if not scroll_ready.exists():
             return {
                 "status": "failed",
-                "skip_reason": f"{adapter.terminal_id} did not finish 100k scrollback (rc={proc.poll()})",
+                "classification": bench.Classification.FAIL.value,
+                "skip_reason": f"{adapter.terminal_id} did not finish scrollback (rc={proc.poll()})",
                 "idle": idle_snap,
                 "post_100k_scrollback": None,
             }
+        try:
+            drain_ms = float(scroll_ready.read_text(encoding="utf-8").strip())
+        except ValueError:
+            drain_ms = None
         scroll_snap = bench.sample_process_tree(proc.pid)
         done_flag.write_text("done\n", encoding="utf-8")
         try:
@@ -940,6 +1406,8 @@ def measure_terminal_memory(
 
     return {
         "status": "ok",
+        "classification": bench.Classification.PASS.value,
+        "drain_ms": round(drain_ms, 3) if drain_ms is not None else None,
         "idle": idle_snap,
         "post_100k_scrollback": scroll_snap,
         "scrollback_delta_rss_kb": delta_rss_kb,
@@ -947,12 +1415,453 @@ def measure_terminal_memory(
     }
 
 
+def measure_terminal_idle_power(
+    adapter: TerminalAdapter,
+    config_path: Path,
+    work_dir: Path,
+    *,
+    idle_settle_ms: int = 800,
+    window_sec: float = 3.0,
+    timeout_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Measure steady-state idle CPU % and context-switch wakeups/sec over a quiet window."""
+    idle_dir = work_dir / f"idle_power_{adapter.terminal_id}"
+    idle_dir.mkdir(parents=True, exist_ok=True)
+    driver = work_dir / "pty_idle_driver.py"
+    driver.write_text(_PTY_IDLE_DRIVER_SCRIPT, encoding="utf-8")
+
+    ready_flag = idle_dir / "idle_power.ready"
+    done_flag = idle_dir / "idle_power.done"
+    for f in (ready_flag, done_flag):
+        if f.exists():
+            f.unlink()
+
+    child_cmd = [sys.executable, str(driver), str(idle_dir), str(idle_settle_ms)]
+    cmd = adapter.build_launch_cmd(child_cmd, config_path)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + timeout_sec
+        while not ready_flag.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not ready_flag.exists():
+            return {
+                "status": "failed",
+                "classification": bench.Classification.FAIL.value,
+                "skip_reason": f"{adapter.terminal_id} did not reach idle_power ready (rc={proc.poll()})",
+            }
+        activity = bench.measure_idle_activity(proc.pid, window_sec=window_sec)
+        done_flag.write_text("done\n", encoding="utf-8")
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            proc.wait(timeout=5)
+        return activity
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def check_scrollback_tier_safety(
+    lines: int,
+    env_info: dict[str, Any],
+    *,
+    work_dir: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Guard against OOM/disk exhaustion on deep scrollback tiers (1M-10M lines)."""
+    ram_avail = env_info.get("ram_available_bytes") or env_info.get("ram_total_bytes")
+    cg_max = (env_info.get("cgroup") or {}).get("memory_max_bytes")
+    effective_mem: int | None = None
+    if isinstance(ram_avail, int) and isinstance(cg_max, int):
+        effective_mem = min(ram_avail, cg_max)
+    elif isinstance(cg_max, int):
+        effective_mem = cg_max
+    elif isinstance(ram_avail, int):
+        effective_mem = ram_avail
+
+    # Conservative estimated memory budget: ~350 bytes/line (raw file + terminal cell/row pages)
+    required_mem_bytes = max(64 * 1024 * 1024, lines * 400)
+    if effective_mem is not None and effective_mem < required_mem_bytes:
+        eff_mib = round(effective_mem / (1024 * 1024), 1)
+        req_mib = round(required_mem_bytes / (1024 * 1024), 1)
+        return (
+            False,
+            f"insufficient effective memory ({eff_mib} MiB < required {req_mib} MiB for {lines} lines)",
+        )
+
+    if work_dir is not None:
+        try:
+            free_disk = shutil.disk_usage(work_dir).free
+            if free_disk < lines * 160:
+                return (
+                    False,
+                    f"insufficient free disk ({free_disk} bytes) for {lines}-line scrollback file",
+                )
+        except OSError:
+            pass
+    return True, None
+
+
+def measure_terminal_scrollback_scaling(
+    adapter: TerminalAdapter,
+    work_dir: Path,
+    env_info: dict[str, Any],
+    *,
+    tiers: tuple[int, ...] = DEFAULT_SCROLLBACK_TIERS,
+    cols: int = 120,
+    rows: int = 40,
+    seed: int = vte_bench.DEFAULT_SEED,
+    idle_settle_ms: int = 800,
+) -> dict[str, Any]:
+    """Measure RSS/PSS and drain latency across 1k to 10M scrollback line tiers."""
+    tier_results: dict[str, Any] = {}
+    for lines in tiers:
+        tier_key = str(lines)
+        safe, reason = check_scrollback_tier_safety(lines, env_info, work_dir=work_dir)
+        if not safe:
+            tier_results[tier_key] = {
+                "lines": lines,
+                "status": "blocked",
+                "classification": bench.Classification.BLOCKED.value,
+                "skip_reason": reason,
+            }
+            continue
+        if adapter.terminal_id == "alacritty" and lines > 100_000:
+            tier_results[tier_key] = {
+                "lines": lines,
+                "status": "unsupported",
+                "classification": bench.Classification.UNSUPPORTED.value,
+                "skip_reason": "alacritty [scrolling] history is capped at 100000 lines",
+            }
+            continue
+
+        cfg = adapter.build_config(work_dir, cols=cols, rows=rows, scrollback_lines=lines)
+        scroll_file = work_dir / f"scrollback_{lines}.bin"
+        if not scroll_file.exists():
+            vte_bench.write_scrollback_lines(scroll_file, lines=lines, seed=seed)
+
+        mem = measure_terminal_memory(
+            adapter,
+            cfg,
+            scroll_file,
+            work_dir,
+            idle_settle_ms=idle_settle_ms,
+            timeout_sec=180.0 if lines >= 1_000_000 else 120.0,
+        )
+        if mem.get("status") != "ok":
+            tier_results[tier_key] = {
+                "lines": lines,
+                "status": mem.get("status", "failed"),
+                "classification": mem.get("classification", bench.Classification.FAIL.value),
+                "skip_reason": mem.get("skip_reason"),
+            }
+            continue
+
+        post = mem["post_100k_scrollback"] or {}
+        delta_rss_kb = mem.get("scrollback_delta_rss_kb")
+        delta_pss_kb = mem.get("scrollback_delta_pss_kb")
+        bpl_rss = (
+            round((delta_rss_kb * 1024.0) / lines, 2)
+            if isinstance(delta_rss_kb, int) and lines > 0
+            else None
+        )
+        bpl_pss = (
+            round((delta_pss_kb * 1024.0) / lines, 2)
+            if isinstance(delta_pss_kb, int) and lines > 0
+            else None
+        )
+        tier_results[tier_key] = {
+            "lines": lines,
+            "status": "ok",
+            "classification": bench.Classification.PASS.value,
+            "drain_ms": mem.get("drain_ms"),
+            "idle": mem.get("idle"),
+            "post_scrollback": post,
+            "rss_mib": post.get("total_rss_mib"),
+            "pss_mib": post.get("total_pss_mib"),
+            "delta_rss_kb": delta_rss_kb,
+            "delta_pss_kb": delta_pss_kb,
+            "bytes_per_line_rss": bpl_rss,
+            "bytes_per_line_pss": bpl_pss,
+        }
+    return tier_results
+
+
+def measure_terminal_first_frame(
+    adapter: TerminalAdapter,
+    config_path: Path,
+    work_dir: Path,
+    *,
+    runs: int = 3,
+    warmup: int = 1,
+    timeout_sec: float = 30.0,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Measure first-usable-frame latency via --screenshot offscreen/PNG capture where supported."""
+    if not adapter.supports_screenshot(platform_name):
+        return {
+            "status": "unsupported",
+            "classification": bench.Classification.UNSUPPORTED.value,
+            "skip_reason": f"{adapter.terminal_id} has no CLI --screenshot first-frame hook",
+            "distribution": bench.summarize_ms([]),
+        }
+    if adapter.binary_path is None:
+        return {
+            "status": "skipped",
+            "classification": bench.Classification.SKIPPED.value,
+            "skip_reason": f"{adapter.terminal_id} binary missing",
+            "distribution": bench.summarize_ms([]),
+        }
+
+    clock_cmd = _prepare_clock_helper(work_dir)
+    env = dict(os.environ, SCREENSHOT_SETTLE_SECONDS="0")
+    samples_ms: list[float] = []
+
+    for idx in range(max(0, warmup) + max(1, runs)):
+        png_path = work_dir / f"first_frame_{adapter.terminal_id}_{idx}.png"
+        sentinel = work_dir / f"ff_sentinel_{adapter.terminal_id}_{idx}.txt"
+        for p in (png_path, sentinel):
+            if p.exists():
+                p.unlink()
+        child_cmd = [*clock_cmd, str(sentinel)]
+        cmd = adapter.build_screenshot_cmd(
+            png_path, child_cmd, config_path, platform_name=platform_name
+        )
+        t0 = time.perf_counter()
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "blocked",
+                "classification": bench.Classification.BLOCKED.value,
+                "skip_reason": f"{adapter.terminal_id} --screenshot timed out after {timeout_sec}s",
+                "distribution": bench.summarize_ms(samples_ms),
+            }
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if res.returncode != 0 or not png_path.is_file():
+            err_msg = (res.stderr or "").strip()[:240]
+            return {
+                "status": "failed",
+                "classification": bench.Classification.FAIL.value,
+                "skip_reason": f"{adapter.terminal_id} --screenshot exited {res.returncode}: {err_msg}",
+                "distribution": bench.summarize_ms(samples_ms),
+            }
+        header = png_path.read_bytes()[:8]
+        if header != b"\x89PNG\r\n\x1a\n":
+            return {
+                "status": "failed",
+                "classification": bench.Classification.INVALID_MEASUREMENT.value,
+                "skip_reason": f"{adapter.terminal_id} --screenshot output is not a valid PNG",
+                "distribution": bench.summarize_ms(samples_ms),
+            }
+        if idx >= max(0, warmup):
+            samples_ms.append(elapsed_ms)
+
+    dist = bench.summarize_ms(samples_ms)
+    return {
+        "status": "ok",
+        "classification": bench.Classification.PASS.value,
+        "method": "witty_screenshot_offscreen_png",
+        "distribution": dist,
+    }
+
+
+def summarize_frame_pacing(
+    frame_intervals_ms: list[float],
+    *,
+    target_hz: float = 60.0,
+    input_to_photon_samples_ms: list[float] | None = None,
+) -> dict[str, Any]:
+    """Summarize genuine frame-interval and optional input-to-photon samples."""
+    if not frame_intervals_ms:
+        return {
+            "status": "invalid",
+            "classification": bench.Classification.INVALID_MEASUREMENT.value,
+            "reason": "no frame interval samples provided",
+            "target_hz": target_hz,
+            "jank_pct": None,
+            "frame_intervals": bench.summarize_ms([]),
+            "input_to_photon": bench.summarize_ms([]),
+        }
+    dist = bench.summarize_ms(frame_intervals_ms)
+    budget_ms = 1000.0 / max(1.0, target_hz)
+    jank_count = sum(1 for v in frame_intervals_ms if v > (1.5 * budget_ms))
+    jank_pct = round((jank_count / len(frame_intervals_ms)) * 100.0, 3)
+    itp = (
+        bench.summarize_ms(input_to_photon_samples_ms)
+        if input_to_photon_samples_ms
+        else bench.summarize_ms([])
+    )
+    return {
+        "status": "ok",
+        "classification": bench.Classification.PASS.value,
+        "target_hz": target_hz,
+        "frame_budget_ms": round(budget_ms, 3),
+        "jank_pct": jank_pct,
+        "frame_intervals": dist,
+        "input_to_photon": itp,
+    }
+
+
+def measure_terminal_frame_pacing(
+    adapter: TerminalAdapter,
+    display: dict[str, Any],
+    *,
+    frame_trace_path: Path | None = None,
+    target_hz: float = 60.0,
+) -> dict[str, Any]:
+    """Collect frame-pacing and input-to-photon metrics when a real hook exists."""
+    if frame_trace_path is not None and frame_trace_path.is_file():
+        try:
+            trace = json.loads(frame_trace_path.read_text(encoding="utf-8"))
+            intervals = [float(x) for x in trace.get("frame_intervals_ms", [])]
+            itp = [float(x) for x in trace.get("input_to_photon_ms", [])] or None
+            if intervals:
+                res = summarize_frame_pacing(
+                    intervals,
+                    target_hz=float(trace.get("target_hz", target_hz)),
+                    input_to_photon_samples_ms=itp,
+                )
+                res["method"] = trace.get("method", "frame_trace_hook")
+                return res
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return {
+                "status": "failed",
+                "classification": bench.Classification.INVALID_MEASUREMENT.value,
+                "skip_reason": f"corrupt frame trace {frame_trace_path}: {exc}",
+                "target_hz": target_hz,
+                "jank_pct": None,
+                "frame_intervals": bench.summarize_ms([]),
+                "input_to_photon": bench.summarize_ms([]),
+            }
+
+    if not display.get("gui_window_available", display.get("available")):
+        return {
+            "status": "blocked",
+            "classification": bench.Classification.BLOCKED.value,
+            "skip_reason": display.get("reason") or "GUI display unavailable for live frame pacing",
+            "target_hz": target_hz,
+            "jank_pct": None,
+            "frame_intervals": bench.summarize_ms([]),
+            "input_to_photon": bench.summarize_ms([]),
+        }
+    if display.get("software_gl"):
+        return {
+            "status": "unsupported",
+            "classification": bench.Classification.UNSUPPORTED.value,
+            "skip_reason": (
+                f"{adapter.terminal_id}: software OpenGL / Xvfb lacks hardware vblank/swap timestamps"
+            ),
+            "target_hz": target_hz,
+            "jank_pct": None,
+            "frame_intervals": bench.summarize_ms([]),
+            "input_to_photon": bench.summarize_ms([]),
+        }
+    return {
+        "status": "unsupported",
+        "classification": bench.Classification.UNSUPPORTED.value,
+        "skip_reason": f"{adapter.terminal_id} does not expose a native frame-pacing/input-to-photon trace hook",
+        "target_hz": target_hz,
+        "jank_pct": None,
+        "frame_intervals": bench.summarize_ms([]),
+        "input_to_photon": bench.summarize_ms([]),
+    }
+
+
 def _platform_key() -> str:
     if sys.platform == "darwin":
         return "macos"
+    if sys.platform.startswith("win"):
+        return "windows"
     if sys.platform.startswith("linux"):
         return "linux"
     return sys.platform
+
+
+def compare_reports(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    allow_throttled: bool = False,
+    alpha: float = 0.05,
+    min_effect_pct: float = 5.0,
+) -> dict[str, Any]:
+    """Compare candidate Schema 4.0.0 report against a baseline report per OS and terminal."""
+    comparisons: dict[str, Any] = {}
+    base_plats = baseline.get("platforms") or {}
+    cand_plats = candidate.get("platforms") or {}
+
+    for plat_name in ("linux", "macos", "windows"):
+        b_plat = base_plats.get(plat_name) or {}
+        c_plat = cand_plats.get(plat_name) or {}
+        if c_plat.get("status") != "ok" or b_plat.get("status") != "ok":
+            comparisons[plat_name] = {
+                "classification": (
+                    bench.Classification.NOT_RUN.value
+                    if c_plat.get("status") != "ok"
+                    else bench.Classification.BLOCKED.value
+                ),
+                "reason": f"baseline={b_plat.get('status')}, candidate={c_plat.get('status')}",
+                "terminals": {},
+            }
+            continue
+
+        b_env = b_plat.get("environment") or {}
+        c_env = c_plat.get("environment") or {}
+        b_terms = b_plat.get("terminals") or {}
+        c_terms = c_plat.get("terminals") or {}
+        term_comps: dict[str, Any] = {}
+
+        for tid, c_entry in c_terms.items():
+            b_entry = b_terms.get(tid) or {}
+            c_status = c_entry.get("status", "not_run")
+            b_status = b_entry.get("status", "not_run")
+
+            metrics: dict[str, Any] = {}
+            metrics["startup_warm"] = bench.compare_distributions(
+                (b_entry.get("startup_warm") or {}).get("samples_ms") or [],
+                (c_entry.get("startup_warm") or {}).get("samples_ms") or [],
+                higher_is_better=False,
+                alpha=alpha,
+                min_effect_pct=min_effect_pct,
+                baseline_env=b_env,
+                candidate_env=c_env,
+                allow_throttled=allow_throttled,
+                baseline_status=b_status,
+                candidate_status=c_status,
+            )
+            for wl_name in ("dense_ascii", "sgr_color_flood", "unicode_grapheme", "alt_screen_tui"):
+                b_wl = ((b_entry.get("vt_throughput") or {}).get(wl_name)) or {}
+                c_wl = ((c_entry.get("vt_throughput") or {}).get(wl_name)) or {}
+                # Note: raw samples are elapsed ms, so lower elapsed ms == higher throughput!
+                metrics[f"vt_{wl_name}"] = bench.compare_distributions(
+                    b_wl.get("samples_ms") or [],
+                    c_wl.get("samples_ms") or [],
+                    higher_is_better=False,
+                    alpha=alpha,
+                    min_effect_pct=min_effect_pct,
+                    baseline_env=b_env,
+                    candidate_env=c_env,
+                    allow_throttled=allow_throttled,
+                    baseline_status=b_status,
+                    candidate_status=c_status,
+                )
+            term_comps[tid] = metrics
+
+        comparisons[plat_name] = {
+            "classification": bench.Classification.PASS.value,
+            "terminals": term_comps,
+        }
+    return comparisons
 
 
 def run_suite(
@@ -966,22 +1875,32 @@ def run_suite(
     vt_warmup: int = 1,
     payload_scale: float = 1.0,
     payload_seed: int = vte_bench.DEFAULT_SEED,
+    order_seed: int = DEFAULT_ORDER_SEED,
     cols: int = 120,
     rows: int = 40,
+    idle_window_sec: float = 3.0,
+    scrollback_tiers: tuple[int, ...] = DEFAULT_SCROLLBACK_TIERS,
+    skip_idle_power: bool = False,
+    skip_scrollback_scaling: bool = False,
+    skip_frame_pacing: bool = False,
     witty_bin: Path | None = None,
     witty_prefix: Path | None = None,
     witty_tarball: Path | None = None,
     witty_bench_bin: Path | None = None,
+    witty_repo_dir: Path | None = None,
+    witty_git_dirty: bool | None = None,
     ghostty_bin: Path | None = None,
     kitty_bin: Path | None = None,
     alacritty_bin: Path | None = None,
     witty_repo: str = "witty-terminal/witty",
     witty_ref: str = "master",
     witty_commit: str | None = None,
+    build_flags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the full head-to-head terminal benchmark suite on the current host."""
-    selected = terminals or list(TERMINAL_ORDER)
+    selected = list(terminals or TERMINAL_ORDER)
     env_info = bench.collect_environment(
+        build_flags=build_flags,
         sample_sizes={
             "startup_cold_runs": cold_runs,
             "startup_warmup_runs": warmup_runs,
@@ -989,12 +1908,18 @@ def run_suite(
             "vt_runs": vt_runs,
             "vt_warmup_runs": vt_warmup,
             "payload_scale": payload_scale,
+            "idle_window_sec": idle_window_sec,
+            "scrollback_tiers": list(scrollback_tiers),
             "cols": cols,
             "rows": rows,
-        }
+        },
+        witty_repo_dir=witty_repo_dir,
+        witty_commit=witty_commit,
+        witty_git_dirty=witty_git_dirty,
     )
     plat_key = _platform_key()
     display = env_info["display"]
+    gui_available = bool(display.get("gui_window_available", display.get("available")))
 
     explicit_bins = {
         "witty": witty_bin,
@@ -1006,26 +1931,42 @@ def run_suite(
     explicit_tarballs = {"witty": witty_tarball}
 
     caveats: list[str] = []
+    if env_info.get("cgroup_throttled"):
+        caveats.append(
+            "Host is running inside a throttled cgroup "
+            f"({'; '.join(env_info['cgroup']['throttle_reasons'])}); "
+            "results must NOT be treated as unrestricted native performance."
+        )
     if plat_key == "linux":
-        if display.get("software_gl") or not display.get("available"):
+        if display.get("software_gl") or not gui_available:
             caveats.append(
                 "Linux CI benchmarks run under Xvfb with Mesa llvmpipe software OpenGL rendering; "
-                "GPU rasterization numbers on Linux are software-emulated and must not be averaged with macOS."
+                "GPU rasterization numbers on Linux are software-emulated and must not be averaged with other OSes."
             )
     elif plat_key == "macos":
         caveats.append(
             "macOS memory measurements use unprivileged `ps -axo pid=,ppid=,rss=,comm=` across the process tree."
         )
-        if not display.get("available"):
+        if not gui_available:
             caveats.append(
-                f"{display.get('reason')}; GUI terminal startup, live-PTY VT throughput, "
-                "and GUI memory were skipped while artifact sizes and internal witty-bench ran natively."
+                f"{display.get('reason')}; interactive GUI windows are BLOCKED while offscreen Metal "
+                "screenshot first-frame (witty --screenshot), artifact sizes, and witty-bench run natively."
+            )
+    elif plat_key == "windows":
+        caveats.append(
+            "Windows memory measurements use Win32 GetProcessMemoryInfo WorkingSetSize/PrivateUsage over ConPTY."
+        )
+        if display.get("software_gl"):
+            caveats.append(
+                f"Windows display uses software Mesa WGL ({display.get('gl_renderer')}); "
+                "GPU rasterization numbers are software-emulated."
             )
 
+    trial_schedule: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="witty-terminal-bench-") as tmp_str:
         work_dir = Path(tmp_str)
         payloads: dict[str, dict[str, Any]] = {}
-        scrollback_path: Path | None = None
+        scrollback_100k_path: Path | None = None
 
         if not probe_only:
             payloads = vte_bench.materialize_payloads(
@@ -1035,13 +1976,17 @@ def run_suite(
                 rows=rows,
                 cols=cols,
             )
-            if display.get("available"):
-                scrollback_path = work_dir / "scrollback_100k.bin"
-                scrollback_path.write_bytes(
-                    vte_bench.generate_scrollback_lines(100_000, seed=payload_seed)
+            if gui_available:
+                scrollback_100k_path = work_dir / "scrollback_100000.bin"
+                vte_bench.write_scrollback_lines(
+                    scrollback_100k_path, lines=100_000, seed=payload_seed
                 )
 
+        adapters: dict[str, TerminalAdapter] = {}
+        sizes: dict[str, dict[str, Any]] = {}
+        configs: dict[str, Path] = {}
         terminal_results: dict[str, Any] = {}
+
         for tid in selected:
             adapter = discover_terminal(
                 tid,
@@ -1049,112 +1994,290 @@ def run_suite(
                 explicit_prefix=explicit_prefixes.get(tid),
                 tarball_path=explicit_tarballs.get(tid),
             )
+            adapters[tid] = adapter
             if adapter.binary_path is None:
+                is_win_unsupported = plat_key == "windows" and tid in ("ghostty", "kitty")
                 terminal_results[tid] = {
                     "id": tid,
                     "name": adapter.display_name,
-                    "status": "skipped",
+                    "status": "unsupported" if is_win_unsupported else "skipped",
+                    "classification": (
+                        bench.Classification.UNSUPPORTED.value
+                        if is_win_unsupported
+                        else bench.Classification.SKIPPED.value
+                    ),
                     "skip_reason": adapter.skip_reason,
                     "version": None,
                     "binary": None,
                     "size": None,
                     "startup_cold": bench.summarize_ms([]),
                     "startup_warm": bench.summarize_ms([]),
+                    "first_frame": {
+                        "status": "not_run",
+                        "classification": bench.Classification.NOT_RUN.value,
+                        "distribution": bench.summarize_ms([]),
+                    },
+                    "frame_pacing": {
+                        "status": "not_run",
+                        "classification": bench.Classification.NOT_RUN.value,
+                    },
                     "vt_throughput": {},
+                    "idle_power": {
+                        "status": "not_run",
+                        "classification": bench.Classification.NOT_RUN.value,
+                    },
+                    "scrollback_scaling": {},
                     "memory": None,
                 }
                 continue
+            sizes[tid] = measure_terminal_size(adapter)
+            configs[tid] = adapter.build_config(work_dir, cols=cols, rows=rows)
 
-            size_info = measure_terminal_size(adapter)
-            if probe_only or not display.get("available"):
-                reason = (
-                    "probe-only mode (--probe-only)"
-                    if probe_only
-                    else f"display unavailable ({display.get('reason', 'no DISPLAY/WAYLAND_DISPLAY')})"
-                )
+        ready_tids = [tid for tid in selected if tid not in terminal_results]
+
+        if probe_only:
+            for tid in ready_tids:
+                adapter = adapters[tid]
                 terminal_results[tid] = {
                     "id": tid,
                     "name": adapter.display_name,
-                    "status": "skipped",
-                    "skip_reason": reason,
+                    "status": "not_run",
+                    "classification": bench.Classification.NOT_RUN.value,
+                    "skip_reason": "probe-only mode (--probe-only)",
                     "version": adapter.version,
                     "binary": str(adapter.binary_path),
-                    "size": size_info,
+                    "size": sizes[tid],
                     "startup_cold": bench.summarize_ms([]),
                     "startup_warm": bench.summarize_ms([]),
+                    "first_frame": {
+                        "status": "not_run",
+                        "classification": bench.Classification.NOT_RUN.value,
+                        "distribution": bench.summarize_ms([]),
+                    },
+                    "frame_pacing": {
+                        "status": "not_run",
+                        "classification": bench.Classification.NOT_RUN.value,
+                    },
                     "vt_throughput": {},
+                    "idle_power": {
+                        "status": "not_run",
+                        "classification": bench.Classification.NOT_RUN.value,
+                    },
+                    "scrollback_scaling": {},
                     "memory": None,
                 }
-                continue
+        else:
+            # First-frame / offscreen Metal screenshot probe runs even on headless macOS!
+            first_frames: dict[str, dict[str, Any]] = {}
+            ff_sched = generate_counterbalanced_schedule(
+                ready_tids, 1, seed=order_seed ^ 0x404, phase="first_frame"
+            )
+            trial_schedule.extend(ff_sched)
+            if ff_sched:
+                for tid in ff_sched[0]["order"]:
+                    if skip_frame_pacing:
+                        first_frames[tid] = {
+                            "status": "not_run",
+                            "classification": bench.Classification.NOT_RUN.value,
+                            "distribution": bench.summarize_ms([]),
+                        }
+                    elif plat_key == "macos" and not display.get("offscreen_metal_supported") and not gui_available:
+                        first_frames[tid] = {
+                            "status": "blocked",
+                            "classification": bench.Classification.BLOCKED.value,
+                            "skip_reason": display.get("reason"),
+                            "distribution": bench.summarize_ms([]),
+                        }
+                    else:
+                        first_frames[tid] = measure_terminal_first_frame(
+                            adapters[tid],
+                            configs[tid],
+                            work_dir,
+                            runs=min(3, max(1, runs)),
+                            warmup=min(1, warmup_runs),
+                            platform_name=plat_key,
+                        )
 
-            cfg_path = adapter.build_config(work_dir, cols=cols, rows=rows)
-            try:
-                startup = measure_terminal_startup(
-                    adapter,
-                    cfg_path,
+            if not gui_available:
+                reason = f"display unavailable ({display.get('reason', 'no display')})"
+                for tid in ready_tids:
+                    adapter = adapters[tid]
+                    ff_res = first_frames.get(tid) or {
+                        "status": "blocked",
+                        "classification": bench.Classification.BLOCKED.value,
+                        "distribution": bench.summarize_ms([]),
+                    }
+                    terminal_results[tid] = {
+                        "id": tid,
+                        "name": adapter.display_name,
+                        "status": "blocked",
+                        "classification": bench.Classification.BLOCKED.value,
+                        "skip_reason": reason,
+                        "version": adapter.version,
+                        "binary": str(adapter.binary_path),
+                        "size": sizes[tid],
+                        "startup_cold": bench.summarize_ms([]),
+                        "startup_warm": bench.summarize_ms([]),
+                        "first_frame": ff_res,
+                        "frame_pacing": measure_terminal_frame_pacing(adapter, display),
+                        "vt_throughput": {},
+                        "idle_power": {
+                            "status": "blocked",
+                            "classification": bench.Classification.BLOCKED.value,
+                            "skip_reason": reason,
+                        },
+                        "scrollback_scaling": {},
+                        "memory": None,
+                    }
+            else:
+                # Interleaved counterbalanced cold & warm startup trials
+                startup_map, startup_sched = measure_interleaved_startup(
+                    {tid: adapters[tid] for tid in ready_tids},
+                    configs,
                     work_dir,
+                    plat_key=plat_key,
                     cold_runs=cold_runs,
                     warmup_runs=warmup_runs,
                     warm_runs=runs,
+                    order_seed=order_seed,
                 )
-            except (RuntimeError, TimeoutError, OSError) as exc:
-                err_text = str(exc)
-                is_headless_nsgl = plat_key == "macos" and (
-                    "NSGL: Failed to find a suitable pixel format" in err_text
-                    or "timed out" in err_text
+                trial_schedule.extend(startup_sched)
+
+                # Counterbalanced phase schedules for VT throughput, idle power, and scrollback
+                vt_sched = generate_counterbalanced_schedule(
+                    ready_tids, 1, seed=order_seed ^ 0x505, phase="vt_throughput"
                 )
-                terminal_results[tid] = {
-                    "id": tid,
-                    "name": adapter.display_name,
-                    "status": "skipped" if is_headless_nsgl else "failed",
-                    "skip_reason": (
-                        f"headless macOS WindowServer/NSGL unavailable: {err_text}"
-                        if is_headless_nsgl
-                        else err_text
-                    ),
-                    "version": adapter.version,
-                    "binary": str(adapter.binary_path),
-                    "size": size_info,
-                    "startup_cold": bench.summarize_ms([]),
-                    "startup_warm": bench.summarize_ms([]),
-                    "vt_throughput": {},
-                    "memory": None,
-                }
-                continue
+                idle_sched = generate_counterbalanced_schedule(
+                    ready_tids, 1, seed=order_seed ^ 0x606, phase="idle_power"
+                )
+                mem_sched = generate_counterbalanced_schedule(
+                    ready_tids, 1, seed=order_seed ^ 0x707, phase="memory_and_scrollback"
+                )
+                trial_schedule.extend(vt_sched + idle_sched + mem_sched)
 
-            vt_res = measure_terminal_vt_throughput(
-                adapter,
-                cfg_path,
-                payloads,
-                work_dir,
-                runs=vt_runs,
-                warmup=vt_warmup,
-            )
-            assert scrollback_path is not None
-            mem_res = measure_terminal_memory(
-                adapter,
-                cfg_path,
-                scrollback_path,
-                work_dir,
-            )
+                vt_results: dict[str, dict[str, Any]] = {}
+                for tid in (vt_sched[0]["order"] if vt_sched else []):
+                    if startup_map[tid]["status"] != "ok":
+                        vt_results[tid] = {
+                            "status": startup_map[tid]["status"],
+                            "classification": startup_map[tid]["classification"],
+                            "skip_reason": startup_map[tid]["skip_reason"],
+                            "workloads": {},
+                        }
+                    else:
+                        vt_results[tid] = measure_terminal_vt_throughput(
+                            adapters[tid],
+                            configs[tid],
+                            payloads,
+                            work_dir,
+                            runs=vt_runs,
+                            warmup=vt_warmup,
+                        )
 
-            terminal_results[tid] = {
-                "id": tid,
-                "name": adapter.display_name,
-                "status": "ok",
-                "skip_reason": None,
-                "version": adapter.version,
-                "binary": str(adapter.binary_path),
-                "size": size_info,
-                "startup_cold": startup["startup_cold"],
-                "startup_warm": startup["startup_warm"],
-                "startup_cold_lifecycle": startup["startup_cold_lifecycle"],
-                "startup_warm_lifecycle": startup["startup_warm_lifecycle"],
-                "cache_eviction": startup["cache_eviction"],
-                "vt_throughput": vt_res.get("workloads", {}),
-                "vt_throughput_status": vt_res.get("status"),
-                "memory": mem_res,
-            }
+                idle_results: dict[str, dict[str, Any]] = {}
+                for tid in (idle_sched[0]["order"] if idle_sched else []):
+                    if skip_idle_power:
+                        idle_results[tid] = {
+                            "status": "not_run",
+                            "classification": bench.Classification.NOT_RUN.value,
+                        }
+                    elif startup_map[tid]["status"] != "ok":
+                        idle_results[tid] = {
+                            "status": startup_map[tid]["status"],
+                            "classification": startup_map[tid]["classification"],
+                            "skip_reason": startup_map[tid]["skip_reason"],
+                        }
+                    else:
+                        idle_results[tid] = measure_terminal_idle_power(
+                            adapters[tid],
+                            configs[tid],
+                            work_dir,
+                            window_sec=idle_window_sec,
+                        )
+
+                mem_results: dict[str, dict[str, Any]] = {}
+                scaling_results: dict[str, dict[str, Any]] = {}
+                for tid in (mem_sched[0]["order"] if mem_sched else []):
+                    if startup_map[tid]["status"] != "ok":
+                        mem_results[tid] = {
+                            "status": startup_map[tid]["status"],
+                            "classification": startup_map[tid]["classification"],
+                            "skip_reason": startup_map[tid]["skip_reason"],
+                        }
+                        scaling_results[tid] = {}
+                        continue
+                    assert scrollback_100k_path is not None
+                    mem_results[tid] = measure_terminal_memory(
+                        adapters[tid], configs[tid], scrollback_100k_path, work_dir
+                    )
+                    if skip_scrollback_scaling:
+                        scaling_results[tid] = {}
+                    else:
+                        scaling_results[tid] = measure_terminal_scrollback_scaling(
+                            adapters[tid],
+                            work_dir,
+                            env_info,
+                            tiers=scrollback_tiers,
+                            cols=cols,
+                            rows=rows,
+                            seed=payload_seed,
+                        )
+
+                for tid in ready_tids:
+                    adapter = adapters[tid]
+                    st_entry = startup_map[tid]
+                    if st_entry["status"] != "ok":
+                        terminal_results[tid] = {
+                            "id": tid,
+                            "name": adapter.display_name,
+                            "status": st_entry["status"],
+                            "classification": st_entry["classification"],
+                            "skip_reason": st_entry["skip_reason"],
+                            "version": adapter.version,
+                            "binary": str(adapter.binary_path),
+                            "size": sizes[tid],
+                            "startup_cold": st_entry["startup_cold"],
+                            "startup_warm": st_entry["startup_warm"],
+                            "first_frame": first_frames.get(tid),
+                            "frame_pacing": measure_terminal_frame_pacing(adapter, display),
+                            "vt_throughput": {},
+                            "idle_power": idle_results.get(tid),
+                            "scrollback_scaling": {},
+                            "memory": None,
+                        }
+                        continue
+
+                    vt_entry = vt_results[tid]
+                    fp_entry = (
+                        {
+                            "status": "not_run",
+                            "classification": bench.Classification.NOT_RUN.value,
+                        }
+                        if skip_frame_pacing
+                        else measure_terminal_frame_pacing(adapter, display)
+                    )
+                    terminal_results[tid] = {
+                        "id": tid,
+                        "name": adapter.display_name,
+                        "status": "ok",
+                        "classification": bench.Classification.PASS.value,
+                        "skip_reason": None,
+                        "version": adapter.version,
+                        "binary": str(adapter.binary_path),
+                        "size": sizes[tid],
+                        "startup_cold": st_entry["startup_cold"],
+                        "startup_warm": st_entry["startup_warm"],
+                        "startup_cold_lifecycle": st_entry["startup_cold_lifecycle"],
+                        "startup_warm_lifecycle": st_entry["startup_warm_lifecycle"],
+                        "cache_eviction": st_entry["cache_eviction"],
+                        "first_frame": first_frames.get(tid),
+                        "frame_pacing": fp_entry,
+                        "vt_throughput": vt_entry.get("workloads", {}),
+                        "vt_throughput_status": vt_entry.get("status"),
+                        "idle_power": idle_results.get(tid),
+                        "scrollback_scaling": scaling_results.get(tid, {}),
+                        "memory": mem_results.get(tid),
+                    }
 
         resolved_bench_bin = witty_bench_bin
         if resolved_bench_bin is None:
@@ -1166,7 +2289,8 @@ def run_suite(
 
         internal_bench = (
             {
-                "status": "skipped",
+                "status": "not_run",
+                "classification": bench.Classification.NOT_RUN.value,
                 "skip_reason": "probe-only mode (--probe-only)",
                 "binary": str(resolved_bench_bin) if resolved_bench_bin else None,
                 "benchmarks": {},
@@ -1193,26 +2317,41 @@ def run_suite(
         for k, v in payloads.items()
     }
 
+    experimental_design = {
+        "order_method": "counterbalanced_latin_square",
+        "order_seed": order_seed,
+        "terminals": selected,
+        "trial_schedule": trial_schedule,
+        "cold_cache_semantics": env_info["cache_semantics"],
+    }
+
     platform_entry = {
         "status": "ok",
+        "classification": bench.Classification.PASS.value,
         "skip_reason": None,
         "environment": env_info,
+        "experimental_design": experimental_design,
         "terminals": terminal_results,
         "witty_internal_bench": internal_bench,
         "caveats": caveats,
     }
 
     platforms = {
-        "linux": platform_entry if plat_key == "linux" else {
-            "status": "skipped",
-            "skip_reason": f"not measured on host OS ({plat_key})",
-            "terminals": {},
-        },
-        "macos": platform_entry if plat_key == "macos" else {
-            "status": "skipped",
-            "skip_reason": f"not measured on host OS ({plat_key})",
-            "terminals": {},
-        },
+        name: (
+            platform_entry
+            if plat_key == name
+            else {
+                "status": "not_run" if probe_only else "skipped",
+                "classification": (
+                    bench.Classification.NOT_RUN.value
+                    if probe_only
+                    else bench.Classification.SKIPPED.value
+                ),
+                "skip_reason": f"not measured on host OS ({plat_key})",
+                "terminals": {},
+            }
+        )
+        for name in ("linux", "macos", "windows")
     }
 
     return {
@@ -1222,12 +2361,17 @@ def run_suite(
             "generator": "witty-terminal/benchmarks",
             "witty_repo": witty_repo,
             "witty_ref": witty_ref,
-            "witty_commit": witty_commit,
+            "witty_commit": env_info.get("witty_commit") or witty_commit,
+            "witty_git_dirty": env_info.get("witty_git_dirty"),
+            "compiler": env_info.get("compiler"),
+            "v_version": env_info.get("v_version"),
+            "build_flags": env_info.get("build_flags") or [],
             "payload_seed": payload_seed,
             "payload_scale": payload_scale,
             "grid": {"cols": cols, "rows": rows},
             "payloads": payload_manifest,
             "sample_sizes": env_info["sample_sizes"],
+            "experimental_design": experimental_design,
         },
         "platforms": platforms,
         "caveats": caveats,
@@ -1235,58 +2379,91 @@ def run_suite(
 
 
 def write_csv_summary(report: dict[str, Any], csv_path: Path) -> None:
-    """Write flat CSV rows from a Schema 3.0.0 report."""
+    """Write flat CSV rows from a Schema 3.0.0 or 4.0.0 report."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = [
         "platform",
         "terminal",
         "status",
+        "classification",
+        "cgroup_throttled",
         "version",
         "binary_bytes",
         "bundle_or_prefix_bytes",
         "startup_cold_p50_ms",
         "startup_warm_p50_ms",
         "startup_warm_p95_ms",
+        "startup_warm_p99_ms",
+        "startup_warm_ci95_low_ms",
+        "startup_warm_ci95_high_ms",
+        "first_frame_p50_ms",
         "vt_dense_ascii_mib_s",
         "vt_sgr_color_flood_mib_s",
         "vt_unicode_grapheme_mib_s",
         "vt_alt_screen_tui_mib_s",
+        "idle_cpu_pct",
+        "idle_wakeups_per_sec",
         "mem_idle_rss_mib",
         "mem_idle_pss_mib",
         "mem_100k_rss_mib",
         "mem_100k_pss_mib",
+        "scrollback_1m_rss_mib",
+        "scrollback_10m_rss_mib",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
         writer.writeheader()
         for plat_name, plat in report.get("platforms", {}).items():
+            env = plat.get("environment") or {}
+            throttled = env.get("cgroup_throttled")
             for tid, entry in (plat.get("terminals") or {}).items():
                 sz = entry.get("size") or {}
                 vt = entry.get("vt_throughput") or {}
                 mem = entry.get("memory") or {}
                 idle = mem.get("idle") or {}
                 post = mem.get("post_100k_scrollback") or {}
+                warm = entry.get("startup_warm") or {}
+                ff_dist = ((entry.get("first_frame") or {}).get("distribution")) or {}
+                ip = entry.get("idle_power") or {}
+                sb = entry.get("scrollback_scaling") or {}
                 writer.writerow(
                     {
                         "platform": plat_name,
                         "terminal": tid,
                         "status": entry.get("status"),
+                        "classification": entry.get("classification"),
+                        "cgroup_throttled": throttled,
                         "version": entry.get("version"),
                         "binary_bytes": sz.get("binary_bytes"),
                         "bundle_or_prefix_bytes": sz.get("bundle_or_prefix_bytes"),
                         "startup_cold_p50_ms": (entry.get("startup_cold") or {}).get("p50_ms"),
-                        "startup_warm_p50_ms": (entry.get("startup_warm") or {}).get("p50_ms"),
-                        "startup_warm_p95_ms": (entry.get("startup_warm") or {}).get("p95_ms"),
+                        "startup_warm_p50_ms": warm.get("p50_ms"),
+                        "startup_warm_p95_ms": warm.get("p95_ms"),
+                        "startup_warm_p99_ms": warm.get("p99_ms"),
+                        "startup_warm_ci95_low_ms": warm.get("ci95_low_ms"),
+                        "startup_warm_ci95_high_ms": warm.get("ci95_high_ms"),
+                        "first_frame_p50_ms": ff_dist.get("p50_ms"),
                         "vt_dense_ascii_mib_s": (vt.get("dense_ascii") or {}).get("median_mib_per_sec"),
                         "vt_sgr_color_flood_mib_s": (vt.get("sgr_color_flood") or {}).get("median_mib_per_sec"),
                         "vt_unicode_grapheme_mib_s": (vt.get("unicode_grapheme") or {}).get("median_mib_per_sec"),
                         "vt_alt_screen_tui_mib_s": (vt.get("alt_screen_tui") or {}).get("median_mib_per_sec"),
+                        "idle_cpu_pct": ip.get("cpu_pct"),
+                        "idle_wakeups_per_sec": ip.get("wakeups_per_sec"),
                         "mem_idle_rss_mib": idle.get("total_rss_mib"),
                         "mem_idle_pss_mib": idle.get("total_pss_mib"),
                         "mem_100k_rss_mib": post.get("total_rss_mib"),
                         "mem_100k_pss_mib": post.get("total_pss_mib"),
+                        "scrollback_1m_rss_mib": (sb.get("1000000") or {}).get("rss_mib"),
+                        "scrollback_10m_rss_mib": (sb.get("10000000") or {}).get("rss_mib"),
                     }
                 )
+
+
+def _parse_tiers(raw: str) -> tuple[int, ...]:
+    vals = [int(x.strip()) for x in raw.split(",") if x.strip()]
+    if not vals or any(v <= 0 for v in vals):
+        raise ValueError("scrollback tiers must be positive integers")
+    return tuple(vals)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1304,23 +2481,43 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vt-runs", type=int, default=5, help="VT throughput measured runs")
     ap.add_argument("--vt-warmup", type=int, default=1, help="VT throughput warmup runs")
     ap.add_argument("--payload-scale", type=float, default=1.0, help="Scale factor for VT payloads")
-    ap.add_argument("--seed", type=int, default=vte_bench.DEFAULT_SEED, help="Deterministic PRNG seed")
+    ap.add_argument("--seed", type=int, default=vte_bench.DEFAULT_SEED, help="Deterministic payload PRNG seed")
+    ap.add_argument("--order-seed", type=int, default=DEFAULT_ORDER_SEED, help="Counterbalanced order PRNG seed")
     ap.add_argument("--cols", type=int, default=120, help="Terminal columns")
     ap.add_argument("--rows", type=int, default=40, help="Terminal rows")
+    ap.add_argument("--idle-window-sec", type=float, default=3.0, help="Idle CPU/wakeup sampling window")
+    ap.add_argument(
+        "--scrollback-tiers",
+        default="1000,100000,1000000,10000000",
+        help="Comma-separated scrollback line tiers",
+    )
+    ap.add_argument("--skip-idle-power", action="store_true")
+    ap.add_argument("--skip-scrollback-scaling", action="store_true")
+    ap.add_argument("--skip-frame-pacing", action="store_true")
     ap.add_argument("--witty-bin", type=Path, default=None)
     ap.add_argument("--witty-prefix", type=Path, default=None)
     ap.add_argument("--witty-tarball", type=Path, default=None)
     ap.add_argument("--witty-bench-bin", type=Path, default=None)
+    ap.add_argument("--witty-repo-dir", type=Path, default=None)
+    ap.add_argument("--witty-dirty", choices=("auto", "true", "false"), default="auto")
+    ap.add_argument("--build-flag", action="append", default=[])
     ap.add_argument("--ghostty-bin", type=Path, default=None)
     ap.add_argument("--kitty-bin", type=Path, default=None)
     ap.add_argument("--alacritty-bin", type=Path, default=None)
     ap.add_argument("--witty-repo", default="witty-terminal/witty")
     ap.add_argument("--witty-ref", default="master")
     ap.add_argument("--witty-commit", default=None)
+    ap.add_argument("--baseline", type=Path, default=None, help="Optional baseline Schema 4.0.0 JSON")
+    ap.add_argument("--allow-throttled", action="store_true", help="Allow throttled baseline comparison")
     ap.add_argument("--output", type=Path, default=None, help="Output JSON path")
     ap.add_argument("--md-out", type=Path, default=None, help="Output Markdown path")
     ap.add_argument("--csv-out", type=Path, default=None, help="Output CSV path")
     a = ap.parse_args(argv)
+
+    dirty_flag: bool | None = (
+        True if a.witty_dirty == "true" else False if a.witty_dirty == "false" else None
+    )
+    tiers = _parse_tiers(a.scrollback_tiers)
 
     report = run_suite(
         terminals=a.terminal,
@@ -1332,12 +2529,21 @@ def main(argv: list[str] | None = None) -> int:
         vt_warmup=a.vt_warmup,
         payload_scale=a.payload_scale,
         payload_seed=a.seed,
+        order_seed=a.order_seed,
         cols=a.cols,
         rows=a.rows,
+        idle_window_sec=a.idle_window_sec,
+        scrollback_tiers=tiers,
+        skip_idle_power=a.skip_idle_power,
+        skip_scrollback_scaling=a.skip_scrollback_scaling,
+        skip_frame_pacing=a.skip_frame_pacing,
         witty_bin=a.witty_bin,
         witty_prefix=a.witty_prefix,
         witty_tarball=a.witty_tarball,
         witty_bench_bin=a.witty_bench_bin,
+        witty_repo_dir=a.witty_repo_dir,
+        witty_git_dirty=dirty_flag,
+        build_flags=a.build_flag,
         ghostty_bin=a.ghostty_bin,
         kitty_bin=a.kitty_bin,
         alacritty_bin=a.alacritty_bin,
@@ -1345,6 +2551,12 @@ def main(argv: list[str] | None = None) -> int:
         witty_ref=a.witty_ref,
         witty_commit=a.witty_commit,
     )
+
+    if a.baseline and a.baseline.is_file():
+        base_doc = json.loads(a.baseline.read_text(encoding="utf-8"))
+        report["comparisons"] = compare_reports(
+            base_doc, report, allow_throttled=a.allow_throttled
+        )
 
     text = json.dumps(report, indent=2, allow_nan=False)
     print(text)

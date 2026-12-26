@@ -178,6 +178,44 @@ def generate_scrollback_lines(lines: int = 100_000, seed: int = DEFAULT_SEED) ->
     return b"".join(out)
 
 
+def write_scrollback_lines(
+    out_path: Path,
+    lines: int = 100_000,
+    seed: int = DEFAULT_SEED,
+    *,
+    chunk_lines: int = 10_000,
+) -> dict[str, Any]:
+    """Stream deterministic N-line scrollback burst directly to disk in O(1) memory."""
+    rng = random.Random(seed ^ 0x5555)
+    templates = [
+        "".join(rng.choice(_ASCII_ALPHABET) for _ in range(64))
+        for _ in range(256)
+    ]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    total_bytes = 0
+    step = max(1, chunk_lines)
+    with out_path.open("wb") as fh:
+        for start in range(0, max(0, lines), step):
+            end = min(lines, start + step)
+            chunk = b"".join(
+                f"\x1b[{31 + (i % 6)}m{i:06d}\x1b[0m {templates[i % len(templates)]}\r\n".encode(
+                    "ascii"
+                )
+                for i in range(start, end)
+            )
+            fh.write(chunk)
+            digest.update(chunk)
+            total_bytes += len(chunk)
+    return {
+        "lines": lines,
+        "bytes": total_bytes,
+        "mib": round(total_bytes / (1024 * 1024), 3),
+        "sha256": digest.hexdigest(),
+        "seed": seed,
+    }
+
+
 def generate_payload(
     name: str,
     *,
@@ -246,6 +284,7 @@ def run_witty_internal_bench(
     if witty_bench_bin is None or not witty_bench_bin.is_file():
         return {
             "status": "skipped",
+            "classification": bench.Classification.SKIPPED.value,
             "skip_reason": "witty-bench binary not found",
             "binary": str(witty_bench_bin) if witty_bench_bin else None,
             "benchmarks": {},
@@ -346,6 +385,7 @@ def run_witty_internal_bench(
         if error_msg is not None or not samples_sec:
             results[label] = {
                 "status": "failed",
+                "classification": bench.Classification.FAIL.value,
                 "error": error_msg or f"non-zero exit codes {exit_codes}",
                 "exit_codes": exit_codes,
             }
@@ -359,14 +399,17 @@ def run_witty_internal_bench(
             )
         results[label] = {
             "status": "ok",
+            "classification": bench.Classification.PASS.value,
             "args": cmd_args,
             "bytes": byte_count,
             "median_mib_per_sec": mib_per_sec,
             **summary,
         }
 
+    any_failed = any(v.get("status") == "failed" for v in results.values())
     return {
         "status": "ok",
+        "classification": bench.Classification.FAIL.value if any_failed else bench.Classification.PASS.value,
         "skip_reason": None,
         "binary": str(witty_bench_bin.resolve()),
         "benchmarks": results,
@@ -408,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
             if witty_bench_path
             else {
                 "status": "skipped",
+                "classification": bench.Classification.SKIPPED.value,
                 "skip_reason": "witty-bench not specified or not on PATH",
                 "binary": None,
                 "benchmarks": {},

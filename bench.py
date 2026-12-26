@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Core terminal benchmark measurement primitives (Schema 3.0.0, stdlib only).
+"""Core terminal benchmark measurement primitives (Schema 4.0.0, stdlib only).
 
 Provides:
-  - Cold vs warm startup latency distributions (min, median/p50, p95, max, mean, stdev, samples_ms)
-  - Linux posix_fadvise(POSIX_FADV_DONTNEED) page-cache eviction on target binaries and shared libraries
-  - Process-tree memory footprint:
-      * Linux: /proc/<pid>/smaps_rollup (Pss/Rss) across descendant tree with /proc/<pid>/status VmRSS fallback
-      * macOS: unprivileged `ps -axo pid=,ppid=,rss=,comm=` across descendant tree
-  - Artifact sizes (binary bytes, app bundle/prefix bytes, tarball bytes) and SHA-256 digests
-  - Display server and Mesa llvmpipe / Xvfb software-GL detection
+  - Cold vs warm startup latency distributions (min, p50, p95, p99, max, mean, stdev,
+    95% Student-t CI, samples_ms)
+  - 10-value explicit classification enum (PASS, FAIL, REGRESSION, IMPROVEMENT,
+    STATISTICALLY_EQUIVALENT, BLOCKED, SKIPPED, UNSUPPORTED, NOT_RUN, INVALID_MEASUREMENT)
+  - Statistical baseline comparison (Mann-Whitney U, Welch's t-test, deterministic
+    bootstrap CI, effect size, cgroup throttling & OS separation guards)
+  - Linux posix_fadvise(POSIX_FADV_DONTNEED) page-cache eviction & documented per-OS semantics
+  - Cgroup v1/v2 throttling & memory/CPU quota inspection
+  - Process-tree memory & idle CPU / context-switch collectors (Linux, macOS, Windows)
+  - Artifact sizes (binary, app bundle/prefix, archive) and SHA-256 digests
+  - Display/GPU detection (X11/Wayland/llvmpipe, macOS Aqua/WindowServer/Metal, Windows WGL/Mesa)
 """
 
 from __future__ import annotations
@@ -18,25 +22,98 @@ import ctypes
 import ctypes.util
 import hashlib
 import json
+import math
 import os
 import platform
+import random
 import shutil
 import statistics
 import subprocess
 import sys
-import time
 from collections import deque
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "3.0.0"
+SCHEMA_VERSION = "4.0.0"
 POSIX_FADV_DONTNEED = 4
 
 
+class Classification(str, Enum):
+    """Explicit 10-value classification enum for benchmark gates and comparisons."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    REGRESSION = "REGRESSION"
+    IMPROVEMENT = "IMPROVEMENT"
+    STATISTICALLY_EQUIVALENT = "STATISTICALLY_EQUIVALENT"
+    BLOCKED = "BLOCKED"
+    SKIPPED = "SKIPPED"
+    UNSUPPORTED = "UNSUPPORTED"
+    NOT_RUN = "NOT_RUN"
+    INVALID_MEASUREMENT = "INVALID_MEASUREMENT"
+
+
+VALID_CLASSIFICATIONS: frozenset[str] = frozenset(c.value for c in Classification)
+
+
+# Exact two-sided 95% Student's t critical values (97.5th percentile) for df = 1..30
+_T_CRIT_975_TABLE: dict[int, float] = {
+    1: 12.7062047364,
+    2: 4.3026527299,
+    3: 3.1824463053,
+    4: 2.7764451052,
+    5: 2.5705818366,
+    6: 2.4469118488,
+    7: 2.3646242510,
+    8: 2.3060041350,
+    9: 2.2621571627,
+    10: 2.2281388520,
+    11: 2.2009851601,
+    12: 2.1788128297,
+    13: 2.1603686565,
+    14: 2.1447866879,
+    15: 2.1314495456,
+    16: 2.1199052992,
+    17: 2.1098155778,
+    18: 2.1009220402,
+    19: 2.0930240544,
+    20: 2.0859634473,
+    21: 2.0796138447,
+    22: 2.0738730679,
+    23: 2.0686576104,
+    24: 2.0638985616,
+    25: 2.0595385528,
+    26: 2.0555294386,
+    27: 2.0518305165,
+    28: 2.0484071418,
+    29: 2.0452296421,
+    30: 2.0422724563,
+}
+
+
 # ---------------------------------------------------------------------------
-# Statistics helpers
+# Statistics helpers & hypothesis testing
 # ---------------------------------------------------------------------------
+
+
+def _t_critical_975(df: int) -> float:
+    """Two-sided 95% Student's t critical value for degrees of freedom df >= 1."""
+    if df < 1:
+        raise ValueError("df must be >= 1")
+    if df in _T_CRIT_975_TABLE:
+        return _T_CRIT_975_TABLE[df]
+    z = 1.959963984540054
+    z3 = z * z * z
+    z5 = z3 * z * z
+    z7 = z5 * z * z
+    return (
+        z
+        + (z3 + z) / (4.0 * df)
+        + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * df * df)
+        + (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / (384.0 * df * df * df)
+    )
 
 
 def percentile(values: list[float], pct: int) -> float:
@@ -49,7 +126,7 @@ def percentile(values: list[float], pct: int) -> float:
 
 
 def summarize_ms(values_ms: list[float]) -> dict[str, Any]:
-    """Compute distribution summary from millisecond samples, keeping raw samples."""
+    """Compute full distribution summary from millisecond samples, keeping raw samples."""
     if not values_ms:
         return {
             "n": 0,
@@ -57,22 +134,39 @@ def summarize_ms(values_ms: list[float]) -> dict[str, Any]:
             "median_ms": None,
             "p50_ms": None,
             "p95_ms": None,
+            "p99_ms": None,
             "max_ms": None,
             "mean_ms": None,
             "stdev_ms": None,
+            "ci95_low_ms": None,
+            "ci95_high_ms": None,
             "samples_ms": [],
         }
-    med = statistics.median(values_ms)
+    clean = [float(v) for v in values_ms]
+    n = len(clean)
+    med = statistics.median(clean)
+    mean = statistics.fmean(clean)
+    stdev = statistics.stdev(clean) if n > 1 else 0.0
+    if n >= 2:
+        margin = _t_critical_975(n - 1) * (stdev / math.sqrt(n))
+        ci_low = round(mean - margin, 3)
+        ci_high = round(mean + margin, 3)
+    else:
+        ci_low = round(mean, 3)
+        ci_high = round(mean, 3)
     return {
-        "n": len(values_ms),
-        "min_ms": round(min(values_ms), 3),
+        "n": n,
+        "min_ms": round(min(clean), 3),
         "median_ms": round(med, 3),
         "p50_ms": round(med, 3),
-        "p95_ms": round(percentile(values_ms, 95), 3),
-        "max_ms": round(max(values_ms), 3),
-        "mean_ms": round(statistics.fmean(values_ms), 3),
-        "stdev_ms": round(statistics.stdev(values_ms) if len(values_ms) > 1 else 0.0, 3),
-        "samples_ms": [round(v, 3) for v in values_ms],
+        "p95_ms": round(percentile(clean, 95), 3),
+        "p99_ms": round(percentile(clean, 99), 3),
+        "max_ms": round(max(clean), 3),
+        "mean_ms": round(mean, 3),
+        "stdev_ms": round(stdev, 3),
+        "ci95_low_ms": ci_low,
+        "ci95_high_ms": ci_high,
+        "samples_ms": [round(v, 3) for v in clean],
     }
 
 
@@ -84,9 +178,401 @@ def summarize_latencies(values_sec: list[float]) -> dict[str, Any]:
 summarize = summarize_latencies
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for regularized incomplete beta function (Numerical Recipes)."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def mann_whitney_u(baseline: list[float], candidate: list[float]) -> dict[str, Any]:
+    """Two-sided Mann-Whitney U test with tie correction and rank-biserial effect size."""
+    n1 = len(baseline)
+    n2 = len(candidate)
+    if n1 == 0 or n2 == 0:
+        raise ValueError("mann_whitney_u requires non-empty samples")
+    combined: list[tuple[float, int]] = [(float(x), 0) for x in baseline] + [
+        (float(x), 1) for x in candidate
+    ]
+    combined.sort(key=lambda item: item[0])
+
+    n_total = n1 + n2
+    ranks_sum_0 = 0.0
+    tie_correction = 0.0
+    idx = 0
+    while idx < n_total:
+        end = idx + 1
+        val = combined[idx][0]
+        while end < n_total and combined[end][0] == val:
+            end += 1
+        count = end - idx
+        avg_rank = 0.5 * ((idx + 1) + end)
+        for j in range(idx, end):
+            if combined[j][1] == 0:
+                ranks_sum_0 += avg_rank
+        if count > 1:
+            tie_correction += count**3 - count
+        idx = end
+
+    u1 = ranks_sum_0 - (n1 * (n1 + 1)) / 2.0
+    u2 = (n1 * n2) - u1
+    u_stat = min(u1, u2)
+    mean_u = (n1 * n2) / 2.0
+    denom = float(n_total * (n_total - 1)) if n_total > 1 else 1.0
+    var_u = ((n1 * n2) / 12.0) * ((n_total + 1.0) - tie_correction / denom)
+    if var_u <= 0.0:
+        z_stat = 0.0
+        p_val = 1.0
+    else:
+        diff = abs(u_stat - mean_u)
+        z_stat = max(0.0, diff - 0.5) / math.sqrt(var_u)
+        p_val = min(1.0, max(0.0, math.erfc(z_stat / math.sqrt(2.0))))
+    # Positive effect size means candidate tends to have larger values than baseline.
+    rank_biserial = (2.0 * u2) / (n1 * n2) - 1.0
+    return {
+        "u_stat": round(u_stat, 4),
+        "z_stat": round(z_stat, 4),
+        "p_value": round(p_val, 6),
+        "effect_size_r": round(rank_biserial, 4),
+    }
+
+
+def welch_t_test(baseline: list[float], candidate: list[float]) -> dict[str, Any]:
+    """Two-sided Welch's t-test for unequal variances + Hedges' g effect size."""
+    n1 = len(baseline)
+    n2 = len(candidate)
+    if n1 < 2 or n2 < 2:
+        raise ValueError("welch_t_test requires at least 2 samples per group")
+    m1 = statistics.fmean(baseline)
+    m2 = statistics.fmean(candidate)
+    v1 = statistics.variance(baseline)
+    v2 = statistics.variance(candidate)
+    se2 = (v1 / n1) + (v2 / n2)
+
+    pooled_sd = math.sqrt((((n1 - 1) * v1) + ((n2 - 1) * v2)) / (n1 + n2 - 2))
+    correction = 1.0 - (3.0 / (4.0 * (n1 + n2) - 9.0)) if (n1 + n2) > 2 else 1.0
+    if pooled_sd > 0:
+        hedges_g = ((m2 - m1) / pooled_sd) * correction
+    else:
+        hedges_g = 0.0
+
+    if se2 <= 0.0:
+        if m1 == m2:
+            return {"t_stat": 0.0, "df": float(n1 + n2 - 2), "p_value": 1.0, "hedges_g": 0.0}
+        return {
+            "t_stat": 1e9 if m2 > m1 else -1e9,
+            "df": float(n1 + n2 - 2),
+            "p_value": 0.0,
+            "hedges_g": round(hedges_g, 4),
+        }
+
+    t_stat = (m2 - m1) / math.sqrt(se2)
+    df_num = se2 * se2
+    df_den = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
+    df = df_num / df_den if df_den > 0.0 else float(n1 + n2 - 2)
+    x = df / (df + t_stat * t_stat)
+    p_val = min(1.0, max(0.0, _regularized_incomplete_beta(0.5 * df, 0.5, x)))
+    return {
+        "t_stat": round(t_stat, 4),
+        "df": round(df, 3),
+        "p_value": round(p_val, 6),
+        "hedges_g": round(hedges_g, 4),
+    }
+
+
+def bootstrap_ci_diff(
+    baseline: list[float],
+    candidate: list[float],
+    *,
+    n_resamples: int = 2000,
+    seed: int = 20260401,
+    statistic: str = "median",
+) -> tuple[float, float]:
+    """Deterministic percentile bootstrap 95% CI for (candidate - baseline)."""
+    if not baseline or not candidate:
+        raise ValueError("bootstrap_ci_diff requires non-empty samples")
+    stat_fn = statistics.median if statistic == "median" else statistics.fmean
+    rng = random.Random(seed)
+    n1 = len(baseline)
+    n2 = len(candidate)
+    diffs: list[float] = []
+    for _ in range(max(100, n_resamples)):
+        s1 = rng.choices(baseline, k=n1)
+        s2 = rng.choices(candidate, k=n2)
+        diffs.append(stat_fn(s2) - stat_fn(s1))
+    diffs.sort()
+    low_idx = max(0, int(0.025 * len(diffs)))
+    high_idx = min(len(diffs) - 1, int(0.975 * len(diffs)))
+    return round(diffs[low_idx], 3), round(diffs[high_idx], 3)
+
+
+def classify_threshold(
+    value: float | None,
+    *,
+    max_val: float | None = None,
+    min_val: float | None = None,
+    status: str = "ok",
+    samples: list[float] | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Classify a single metric against a threshold using the 10-value enum."""
+    status_norm = status.lower()
+    if status_norm == "not_run":
+        return {"classification": Classification.NOT_RUN.value, "reason": reason or "not run"}
+    if status_norm == "skipped":
+        return {"classification": Classification.SKIPPED.value, "reason": reason or "skipped"}
+    if status_norm == "unsupported":
+        return {"classification": Classification.UNSUPPORTED.value, "reason": reason or "unsupported"}
+    if status_norm == "blocked":
+        return {"classification": Classification.BLOCKED.value, "reason": reason or "blocked"}
+    if status_norm in ("invalid", "invalid_measurement"):
+        return {
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": reason or "invalid measurement",
+        }
+    if status_norm in ("failed", "fail"):
+        return {"classification": Classification.FAIL.value, "reason": reason or "execution failed"}
+
+    if value is None or not math.isfinite(value):
+        return {
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": reason or "missing or non-finite metric value",
+        }
+    if samples is not None:
+        if len(samples) == 0 or any((not math.isfinite(x)) or x < 0.0 for x in samples):
+            return {
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": reason or "empty, non-finite, or negative sample values",
+            }
+    if max_val is not None and value > max_val:
+        return {
+            "classification": Classification.FAIL.value,
+            "reason": f"value {value} exceeds max threshold {max_val}",
+        }
+    if min_val is not None and value < min_val:
+        return {
+            "classification": Classification.FAIL.value,
+            "reason": f"value {value} below min threshold {min_val}",
+        }
+    return {"classification": Classification.PASS.value, "reason": reason or "within thresholds"}
+
+
+def _status_to_classification(status: str) -> Classification | None:
+    s = status.strip().lower()
+    mapping = {
+        "not_run": Classification.NOT_RUN,
+        "skipped": Classification.SKIPPED,
+        "unsupported": Classification.UNSUPPORTED,
+        "blocked": Classification.BLOCKED,
+        "invalid": Classification.INVALID_MEASUREMENT,
+        "invalid_measurement": Classification.INVALID_MEASUREMENT,
+        "failed": Classification.FAIL,
+        "fail": Classification.FAIL,
+    }
+    return mapping.get(s)
+
+
+def compare_distributions(
+    baseline_samples: list[float],
+    candidate_samples: list[float],
+    *,
+    higher_is_better: bool = False,
+    alpha: float = 0.05,
+    min_effect_pct: float = 5.0,
+    baseline_env: dict[str, Any] | None = None,
+    candidate_env: dict[str, Any] | None = None,
+    allow_throttled: bool = False,
+    baseline_status: str = "ok",
+    candidate_status: str = "ok",
+    bootstrap_seed: int = 20260401,
+) -> dict[str, Any]:
+    """Compare candidate vs baseline samples using Mann-Whitney U, Welch t, and bootstrap CI."""
+    cand_non_ok = _status_to_classification(candidate_status)
+    base_non_ok = _status_to_classification(baseline_status)
+    if cand_non_ok is not None:
+        return {
+            "classification": cand_non_ok.value,
+            "reason": f"candidate status is {candidate_status}",
+        }
+    if base_non_ok is not None:
+        return {
+            "classification": Classification.BLOCKED.value
+            if base_non_ok == Classification.BLOCKED
+            else Classification.INVALID_MEASUREMENT.value,
+            "reason": f"baseline status is {baseline_status}",
+        }
+
+    # Strict OS separation guard
+    if baseline_env and candidate_env:
+        b_os = (baseline_env.get("os") or "").lower()
+        c_os = (candidate_env.get("os") or "").lower()
+        if b_os and c_os and b_os != c_os:
+            return {
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": f"cross-OS comparison forbidden ({b_os} vs {c_os})",
+            }
+        b_throt = bool((baseline_env.get("cgroup") or {}).get("cgroup_throttled", False))
+        c_throt = bool((candidate_env.get("cgroup") or {}).get("cgroup_throttled", False))
+        if (b_throt != c_throt or c_throt) and not allow_throttled:
+            return {
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": (
+                    f"cgroup throttling guard triggered (baseline_throttled={b_throt}, "
+                    f"candidate_throttled={c_throt})"
+                ),
+            }
+
+    if not baseline_samples or not candidate_samples:
+        return {
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": "empty sample distribution",
+        }
+    if any((not math.isfinite(x)) or x < 0.0 for x in baseline_samples) or any(
+        (not math.isfinite(x)) or x < 0.0 for x in candidate_samples
+    ):
+        return {
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": "non-finite or negative measurement sample",
+        }
+    if len(baseline_samples) < 2 or len(candidate_samples) < 2:
+        return {
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": "insufficient sample count (n < 2) for statistical comparison",
+        }
+
+    base_med = statistics.median(baseline_samples)
+    cand_med = statistics.median(candidate_samples)
+    pct_change = (
+        ((cand_med - base_med) / base_med) * 100.0 if base_med > 0.0 else 0.0
+    )
+
+    mwu = mann_whitney_u(baseline_samples, candidate_samples)
+    welch = welch_t_test(baseline_samples, candidate_samples)
+    ci_low, ci_high = bootstrap_ci_diff(
+        baseline_samples,
+        candidate_samples,
+        seed=bootstrap_seed,
+        statistic="median",
+    )
+    ci_excludes_zero = (ci_low > 0.0 and ci_high > 0.0) or (ci_low < 0.0 and ci_high < 0.0)
+    stat_sig = (mwu["p_value"] < alpha) and ci_excludes_zero
+    practical_sig = abs(pct_change) >= min_effect_pct
+
+    if stat_sig and practical_sig:
+        improved = (cand_med > base_med) if higher_is_better else (cand_med < base_med)
+        cls = Classification.IMPROVEMENT if improved else Classification.REGRESSION
+        reason = (
+            f"{'improvement' if improved else 'regression'} of {pct_change:+.2f}% "
+            f"(p={mwu['p_value']:.4f}, 95% CI [{ci_low}, {ci_high}])"
+        )
+    else:
+        cls = Classification.STATISTICALLY_EQUIVALENT
+        reason = (
+            f"equivalent ({pct_change:+.2f}%, p={mwu['p_value']:.4f}, "
+            f"95% CI [{ci_low}, {ci_high}])"
+        )
+
+    return {
+        "classification": cls.value,
+        "reason": reason,
+        "baseline_median": round(base_med, 3),
+        "candidate_median": round(cand_med, 3),
+        "pct_change": round(pct_change, 3),
+        "ci95_diff_low": ci_low,
+        "ci95_diff_high": ci_high,
+        "mann_whitney_u": mwu,
+        "welch_t": welch,
+        "alpha": alpha,
+        "min_effect_pct": min_effect_pct,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Linux posix_fadvise(POSIX_FADV_DONTNEED) cache eviction
 # ---------------------------------------------------------------------------
+
+
+def cache_eviction_semantics(platform_name: str | None = None) -> dict[str, str]:
+    """Document cache eviction semantics cleanly per operating system."""
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("linux"):
+        return {
+            "os": "linux",
+            "method": "posix_fadvise(POSIX_FADV_DONTNEED)",
+            "notes": (
+                "Evicts clean page-cache pages for executable and ldd-resolved shared libraries "
+                "before cold runs; shared pages actively mapped by other processes may remain resident."
+            ),
+        }
+    if plat == "darwin":
+        return {
+            "os": "macos",
+            "method": "unprivileged_first_run_no_purge",
+            "notes": (
+                "Unprivileged macOS cannot invoke purge(8); cold run reflects first launch "
+                "without root VM cache flush."
+            ),
+        }
+    if plat.startswith("win"):
+        return {
+            "os": "windows",
+            "method": "unprivileged_first_run_no_standby_purge",
+            "notes": (
+                "Unprivileged Windows cannot flush the OS standby list; cold run reflects "
+                "first launch without elevated cache purge."
+            ),
+        }
+    return {"os": plat, "method": "none", "notes": f"no cache eviction defined for {plat}"}
 
 
 def _load_libc() -> Any | None:
@@ -185,12 +671,237 @@ def drop_file_page_cache(paths: list[Path]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Process-tree & memory parsers
+# Cgroup / Throttling Metadata Collector
+# ---------------------------------------------------------------------------
+
+
+def _read_text_if_exists(path: Path) -> str | None:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    return None
+
+
+def _ancestor_dirs(leaf: Path, root: Path) -> list[Path]:
+    """Return directories from leaf up to root (inclusive)."""
+    dirs: list[Path] = []
+    cur = leaf
+    root_res = root.resolve()
+    while True:
+        dirs.append(cur)
+        if cur.resolve() == root_res:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return dirs
+
+
+def collect_cgroup_info(
+    *,
+    proc_self_cgroup: Path = Path("/proc/self/cgroup"),
+    sys_fs_cgroup: Path = Path("/sys/fs/cgroup"),
+    ram_total_bytes: int | None = None,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    """Inspect Linux cgroup v2/v1 CPU and memory limits to flag throttled runs."""
+    plat = (platform_name or sys.platform).lower()
+    if not plat.startswith("linux"):
+        return {
+            "cgroup_version": None,
+            "cgroup_path": None,
+            "cgroup_throttled": False,
+            "cpu_max": None,
+            "cpu_quota": None,
+            "cpu_quota_us": None,
+            "cpu_period_us": None,
+            "memory_max": None,
+            "memory_max_bytes": None,
+            "memory_high": None,
+            "memory_high_bytes": None,
+            "pids_max": None,
+            "throttle_reasons": [],
+        }
+
+    cgroup_text = _read_text_if_exists(proc_self_cgroup)
+    if not cgroup_text:
+        return {
+            "cgroup_version": None,
+            "cgroup_path": None,
+            "cgroup_throttled": False,
+            "cpu_max": None,
+            "cpu_quota": None,
+            "cpu_quota_us": None,
+            "cpu_period_us": None,
+            "memory_max": None,
+            "memory_max_bytes": None,
+            "memory_high": None,
+            "memory_high_bytes": None,
+            "pids_max": None,
+            "throttle_reasons": [],
+        }
+
+    v2_rel: str | None = None
+    v1_controllers: dict[str, str] = {}
+    for line in cgroup_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        hid, ctrls, rel = parts
+        if hid == "0" and ctrls == "":
+            v2_rel = rel
+        else:
+            for ctrl in ctrls.split(","):
+                if ctrl:
+                    v1_controllers[ctrl] = rel
+
+    cpu_max_raw: str | None = None
+    cpu_quota_us: int | None = None
+    cpu_period_us: int | None = None
+    cpu_quota_pct: float | None = None
+    mem_max_raw: str | None = None
+    mem_max_bytes: int | None = None
+    mem_high_raw: str | None = None
+    mem_high_bytes: int | None = None
+    pids_max_raw: str | None = None
+    throttle_reasons: list[str] = []
+    cg_version: int | None = None
+    cg_path: str | None = None
+
+    if v2_rel is not None and sys_fs_cgroup.exists():
+        cg_version = 2
+        cg_path = v2_rel
+        leaf = sys_fs_cgroup / v2_rel.lstrip("/")
+        if not leaf.exists():
+            leaf = sys_fs_cgroup
+        search_dirs = _ancestor_dirs(leaf, sys_fs_cgroup)
+
+        # Find tightest active cpu.max across cgroup hierarchy
+        best_ratio: float | None = None
+        for d in search_dirs:
+            txt = _read_text_if_exists(d / "cpu.max")
+            if not txt:
+                continue
+            if cpu_max_raw is None:
+                cpu_max_raw = txt
+            tokens = txt.split()
+            if len(tokens) >= 2 and tokens[0] != "max":
+                try:
+                    q_us = int(tokens[0])
+                    p_us = int(tokens[1])
+                    if p_us > 0:
+                        ratio = q_us / p_us
+                        if best_ratio is None or ratio < best_ratio:
+                            best_ratio = ratio
+                            cpu_quota_us = q_us
+                            cpu_period_us = p_us
+                            cpu_max_raw = txt
+                except ValueError:
+                    pass
+        if best_ratio is not None:
+            cpu_quota_pct = round(best_ratio * 100.0, 2)
+            throttle_reasons.append(f"cgroup v2 cpu.max={cpu_max_raw} ({cpu_quota_pct}%)")
+
+        # Find tightest active memory.max and memory.high
+        for d in search_dirs:
+            mmax = _read_text_if_exists(d / "memory.max")
+            if mmax is not None and mem_max_raw is None:
+                mem_max_raw = mmax
+            if mmax and mmax != "max" and mmax.isdigit():
+                val = int(mmax)
+                if mem_max_bytes is None or val < mem_max_bytes:
+                    mem_max_bytes = val
+                    mem_max_raw = mmax
+            mhigh = _read_text_if_exists(d / "memory.high")
+            if mhigh is not None and mem_high_raw is None:
+                mem_high_raw = mhigh
+            if mhigh and mhigh != "max" and mhigh.isdigit():
+                val = int(mhigh)
+                if mem_high_bytes is None or val < mem_high_bytes:
+                    mem_high_bytes = val
+                    mem_high_raw = mhigh
+            pmax = _read_text_if_exists(d / "pids.max")
+            if pmax is not None and pids_max_raw is None:
+                pids_max_raw = pmax
+
+    elif v1_controllers and sys_fs_cgroup.exists():
+        cg_version = 1
+        cpu_rel = v1_controllers.get("cpu") or v1_controllers.get("cpu,cpuacct")
+        mem_rel = v1_controllers.get("memory")
+        cg_path = cpu_rel or mem_rel
+        if cpu_rel is not None:
+            cpu_dir = sys_fs_cgroup / "cpu" / cpu_rel.lstrip("/")
+            if not cpu_dir.exists():
+                cpu_dir = sys_fs_cgroup / "cpu,cpuacct" / cpu_rel.lstrip("/")
+            q_txt = _read_text_if_exists(cpu_dir / "cpu.cfs_quota_us")
+            p_txt = _read_text_if_exists(cpu_dir / "cpu.cfs_period_us")
+            if q_txt is not None and p_txt is not None:
+                cpu_max_raw = f"{q_txt} {p_txt}"
+                try:
+                    q_us = int(q_txt)
+                    p_us = int(p_txt)
+                    if q_us > 0 and p_us > 0:
+                        cpu_quota_us = q_us
+                        cpu_period_us = p_us
+                        cpu_quota_pct = round((q_us / p_us) * 100.0, 2)
+                        throttle_reasons.append(f"cgroup v1 cpu quota={cpu_quota_pct}%")
+                except ValueError:
+                    pass
+        if mem_rel is not None:
+            mem_dir = sys_fs_cgroup / "memory" / mem_rel.lstrip("/")
+            lim_txt = _read_text_if_exists(mem_dir / "memory.limit_in_bytes")
+            if lim_txt and lim_txt.isdigit():
+                mem_max_raw = lim_txt
+                val = int(lim_txt)
+                if val < (1 << 60):
+                    mem_max_bytes = val
+
+    mem_cap_threshold = ram_total_bytes if ram_total_bytes is not None else (1 << 60)
+    if mem_max_bytes is not None and mem_max_bytes < mem_cap_threshold:
+        throttle_reasons.append(
+            f"memory.max={mem_max_bytes} bytes ({round(mem_max_bytes / (1024**3), 2)} GiB)"
+        )
+    if mem_high_bytes is not None and mem_high_bytes < mem_cap_threshold:
+        throttle_reasons.append(
+            f"memory.high={mem_high_bytes} bytes ({round(mem_high_bytes / (1024**3), 2)} GiB)"
+        )
+
+    throttled = len(throttle_reasons) > 0
+    return {
+        "cgroup_version": cg_version,
+        "cgroup_path": cg_path,
+        "cgroup_throttled": throttled,
+        "cpu_max": cpu_max_raw,
+        "cpu_quota": f"{cpu_quota_pct}%" if cpu_quota_pct is not None else None,
+        "cpu_quota_us": cpu_quota_us,
+        "cpu_period_us": cpu_period_us,
+        "memory_max": mem_max_raw,
+        "memory_max_bytes": mem_max_bytes,
+        "memory_high": mem_high_raw,
+        "memory_high_bytes": mem_high_bytes,
+        "pids_max": pids_max_raw,
+        "throttle_reasons": throttle_reasons,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Process-tree, memory, and CPU/wakeup parsers
 # ---------------------------------------------------------------------------
 
 
 def parse_proc_stat(stat_text: str) -> tuple[int, int, str] | None:
     """Parse /proc/<pid>/stat into (pid, ppid, comm), handling spaces/parens in comm."""
+    parsed = parse_proc_stat_full(stat_text)
+    if parsed is None:
+        return None
+    return parsed["pid"], parsed["ppid"], parsed["comm"]
+
+
+def parse_proc_stat_full(stat_text: str) -> dict[str, Any] | None:
+    """Parse /proc/<pid>/stat including utime and stime clock ticks."""
     text = stat_text.strip()
     if not text:
         return None
@@ -210,7 +921,16 @@ def parse_proc_stat(stat_text: str) -> tuple[int, int, str] | None:
         ppid = int(rest[1])
     except ValueError:
         return None
-    return pid, ppid, comm
+    utime = 0
+    stime = 0
+    if len(rest) >= 13:
+        try:
+            utime = int(rest[11])
+            stime = int(rest[12])
+        except ValueError:
+            utime = 0
+            stime = 0
+    return {"pid": pid, "ppid": ppid, "comm": comm, "utime": utime, "stime": stime}
 
 
 def parse_smaps_rollup(text: str) -> dict[str, int]:
@@ -256,6 +976,22 @@ def parse_proc_status_rss(text: str) -> int | None:
                 except ValueError:
                     return None
     return None
+
+
+def parse_proc_status_ctxt_switches(text: str) -> tuple[int, int]:
+    """Parse voluntary_ctxt_switches and nonvoluntary_ctxt_switches from status."""
+    vol = 0
+    nonvol = 0
+    for line in text.splitlines():
+        if line.startswith("voluntary_ctxt_switches:"):
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                vol = int(val)
+        elif line.startswith("nonvoluntary_ctxt_switches:"):
+            val = line.split(":", 1)[1].strip()
+            if val.isdigit():
+                nonvol = int(val)
+    return vol, nonvol
 
 
 def _descendant_pids(root_pid: int, edges: dict[int, list[int]]) -> list[int]:
@@ -547,17 +1283,201 @@ def collect_macos_process_tree(
     }
 
 
+def _win32_snapshot_and_memory() -> list[dict[str, Any]]:
+    """Collect Windows processes + WorkingSet/PrivateUsage via stdlib ctypes (no psutil)."""
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    PROCESS_VM_READ = 0x0010
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_int32),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_uint32),
+            ("PageFaultCount", ctypes.c_uint32),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE:
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(pe))
+        while ok:
+            pid = int(pe.th32ProcessID)
+            ppid = int(pe.th32ParentProcessID)
+            comm = str(pe.szExeFile)
+            rss_kb: int | None = None
+            private_kb: int | None = None
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid
+            )
+            if not handle:
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if handle:
+                try:
+                    pmc = PROCESS_MEMORY_COUNTERS_EX()
+                    pmc.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS_EX)
+                    if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                        rss_kb = int(pmc.WorkingSetSize) // 1024
+                        private_kb = int(pmc.PrivateUsage) // 1024
+                finally:
+                    kernel32.CloseHandle(handle)
+            rows.append(
+                {
+                    "pid": pid,
+                    "ppid": ppid,
+                    "comm": comm,
+                    "rss_kb": rss_kb,
+                    "private_kb": private_kb,
+                }
+            )
+            ok = kernel32.Process32NextW(snap, ctypes.byref(pe))
+    finally:
+        kernel32.CloseHandle(snap)
+    return rows
+
+
+def collect_windows_process_tree(
+    root_pid: int,
+    *,
+    snapshot_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Walk Windows process tree via Toolhelp32 + GetProcessMemoryInfo (WorkingSetSize)."""
+    if snapshot_rows is None:
+        if not sys.platform.startswith("win"):
+            return {
+                "status": "unsupported",
+                "method": "win32_get_process_memory_info",
+                "reason": f"win32 collector called on {sys.platform}",
+                "process_count": 0,
+                "processes": [],
+                "total_pss_kb": None,
+                "total_pss_mib": None,
+                "total_rss_kb": None,
+                "total_rss_mib": None,
+                "pss_complete": False,
+                "fallback_processes": 0,
+            }
+        try:
+            snapshot_rows = _win32_snapshot_and_memory()
+        except OSError as exc:
+            return {
+                "status": "unavailable",
+                "method": "win32_get_process_memory_info",
+                "reason": str(exc),
+                "process_count": 0,
+                "processes": [],
+                "total_pss_kb": None,
+                "total_pss_mib": None,
+                "total_rss_kb": None,
+                "total_rss_mib": None,
+                "pss_complete": False,
+                "fallback_processes": 0,
+            }
+
+    by_pid = {int(r["pid"]): r for r in snapshot_rows}
+    if root_pid not in by_pid:
+        return {
+            "status": "exited",
+            "method": "win32_get_process_memory_info",
+            "reason": f"root pid {root_pid} exited",
+            "process_count": 0,
+            "processes": [],
+            "total_pss_kb": None,
+            "total_pss_mib": None,
+            "total_rss_kb": None,
+            "total_rss_mib": None,
+            "pss_complete": False,
+            "fallback_processes": 0,
+        }
+
+    children: dict[int, list[int]] = {}
+    for r in snapshot_rows:
+        children.setdefault(int(r["ppid"]), []).append(int(r["pid"]))
+    tree_pids = _descendant_pids(root_pid, children)
+
+    processes: list[dict[str, Any]] = []
+    rss_values: list[int] = []
+    private_values: list[int] = []
+    for pid in tree_pids:
+        row = by_pid[pid]
+        rss_kb = row.get("rss_kb")
+        priv_kb = row.get("private_kb")
+        if rss_kb is not None:
+            rss_values.append(int(rss_kb))
+        if priv_kb is not None:
+            private_values.append(int(priv_kb))
+        processes.append(
+            {
+                "pid": pid,
+                "ppid": int(row["ppid"]),
+                "comm": str(row.get("comm") or ""),
+                "pss_kb": None,
+                "rss_kb": int(rss_kb) if rss_kb is not None else None,
+                "private_kb": int(priv_kb) if priv_kb is not None else None,
+                "source": "win32_working_set",
+            }
+        )
+
+    total_rss = sum(rss_values) if rss_values else None
+    total_priv = sum(private_values) if private_values else None
+    return {
+        "status": "ok" if rss_values else "restricted",
+        "method": "win32_get_process_memory_info",
+        "process_count": len(processes),
+        "processes": processes,
+        "total_pss_kb": None,
+        "total_pss_mib": None,
+        "total_rss_kb": total_rss,
+        "total_rss_mib": round(total_rss / 1024.0, 3) if total_rss is not None else None,
+        "total_private_kb": total_priv,
+        "total_private_mib": round(total_priv / 1024.0, 3) if total_priv is not None else None,
+        "pss_complete": False,
+        "fallback_processes": len(processes),
+    }
+
+
 def sample_process_tree(
     root_pid: int,
     platform_name: str | None = None,
     proc_root: Path = Path("/proc"),
 ) -> dict[str, Any]:
     """Dispatch process-tree memory measurement for the current or specified OS."""
-    plat = platform_name or sys.platform
+    plat = (platform_name or sys.platform).lower()
     if plat.startswith("linux"):
         return collect_linux_process_tree(root_pid, proc_root=proc_root)
     if plat == "darwin":
         return collect_macos_process_tree(root_pid)
+    if plat.startswith("win"):
+        return collect_windows_process_tree(root_pid)
     return {
         "status": "unsupported",
         "method": f"unsupported:{plat}",
@@ -569,6 +1489,358 @@ def sample_process_tree(
         "total_rss_mib": None,
         "pss_complete": False,
         "fallback_processes": 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Idle CPU & Context-Switch / Wakeup Measurement
+# ---------------------------------------------------------------------------
+
+
+def collect_linux_proc_activity(
+    root_pid: int, proc_root: Path = Path("/proc")
+) -> dict[str, Any]:
+    """Snapshot cumulative CPU ticks and context switches across Linux descendant tree."""
+    if not proc_root.exists():
+        return {"status": "unavailable", "reason": f"{proc_root} missing"}
+
+    stats: dict[int, dict[str, Any]] = {}
+    children: dict[int, list[int]] = {}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as exc:
+        return {"status": "unavailable", "reason": str(exc)}
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        parsed = parse_proc_stat_full(stat_text)
+        if parsed is None:
+            continue
+        pid = parsed["pid"]
+        stats[pid] = parsed
+        children.setdefault(parsed["ppid"], []).append(pid)
+
+    if root_pid not in stats:
+        return {"status": "exited", "reason": f"root pid {root_pid} exited"}
+
+    tree_pids = _descendant_pids(root_pid, children)
+    total_utime = 0
+    total_stime = 0
+    total_vol = 0
+    total_nonvol = 0
+
+    for pid in tree_pids:
+        total_utime += stats[pid]["utime"]
+        total_stime += stats[pid]["stime"]
+        pdir = proc_root / str(pid)
+        task_dir = pdir / "task"
+        summed_tasks = False
+        if task_dir.is_dir():
+            try:
+                for tid_dir in task_dir.iterdir():
+                    status_file = tid_dir / "status"
+                    if status_file.is_file():
+                        v, nv = parse_proc_status_ctxt_switches(
+                            status_file.read_text(encoding="utf-8", errors="replace")
+                        )
+                        total_vol += v
+                        total_nonvol += nv
+                        summed_tasks = True
+            except OSError:
+                pass
+        if not summed_tasks:
+            try:
+                v, nv = parse_proc_status_ctxt_switches(
+                    (pdir / "status").read_text(encoding="utf-8", errors="replace")
+                )
+                total_vol += v
+                total_nonvol += nv
+            except OSError:
+                pass
+
+    return {
+        "status": "ok",
+        "method": "linux_proc_stat_and_task_ctxt_switches",
+        "process_count": len(tree_pids),
+        "utime_ticks": total_utime,
+        "stime_ticks": total_stime,
+        "voluntary_ctxt_switches": total_vol,
+        "nonvoluntary_ctxt_switches": total_nonvol,
+    }
+
+
+def compute_idle_activity_delta(
+    snap0: dict[str, Any],
+    snap1: dict[str, Any],
+    elapsed_sec: float,
+    clk_tck: int = 100,
+) -> dict[str, Any]:
+    """Compute idle CPU % and wakeups/sec from two Linux proc activity snapshots."""
+    if snap0.get("status") != "ok" or snap1.get("status") != "ok":
+        return {
+            "status": "failed",
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": snap1.get("reason") or snap0.get("reason") or "snapshot unavailable",
+        }
+    if elapsed_sec <= 0.0 or clk_tck <= 0:
+        return {
+            "status": "failed",
+            "classification": Classification.INVALID_MEASUREMENT.value,
+            "reason": "elapsed_sec and clk_tck must be positive",
+        }
+
+    du = max(0, int(snap1["utime_ticks"]) - int(snap0["utime_ticks"]))
+    ds = max(0, int(snap1["stime_ticks"]) - int(snap0["stime_ticks"]))
+    d_vol = max(0, int(snap1["voluntary_ctxt_switches"]) - int(snap0["voluntary_ctxt_switches"]))
+    d_nonvol = max(
+        0, int(snap1["nonvoluntary_ctxt_switches"]) - int(snap0["nonvoluntary_ctxt_switches"])
+    )
+    user_ms = (du / clk_tck) * 1000.0
+    sys_ms = (ds / clk_tck) * 1000.0
+    cpu_sec = (du + ds) / float(clk_tck)
+    cpu_pct = (cpu_sec / elapsed_sec) * 100.0
+    total_ctxt = d_vol + d_nonvol
+    wakeups_per_sec = d_vol / elapsed_sec
+
+    return {
+        "status": "ok",
+        "method": snap1.get("method", "linux_proc_stat_and_task_ctxt_switches"),
+        "window_sec": round(elapsed_sec, 3),
+        "process_count": snap1.get("process_count", 1),
+        "cpu_pct": round(cpu_pct, 3),
+        "user_ms": round(user_ms, 3),
+        "system_ms": round(sys_ms, 3),
+        "voluntary_ctxt_switches": d_vol,
+        "nonvoluntary_ctxt_switches": d_nonvol,
+        "total_ctxt_switches": total_ctxt,
+        "wakeups_per_sec": round(wakeups_per_sec, 3),
+        "classification": Classification.PASS.value,
+    }
+
+
+def _collect_macos_proc_activity(root_pid: int) -> dict[str, Any]:
+    """Snapshot CPU time (ns) and context switches via macOS libproc proc_pidinfo."""
+    libproc_path = ctypes.util.find_library("proc") or "/usr/lib/libSystem.B.dylib"
+    try:
+        libproc = ctypes.CDLL(libproc_path)
+    except OSError:
+        libproc = None
+
+    PROC_PIDTASKINFO = 4
+
+    class ProcTaskInfo(ctypes.Structure):
+        _fields_ = [
+            ("pti_virtual_size", ctypes.c_uint64),
+            ("pti_resident_size", ctypes.c_uint64),
+            ("pti_total_user", ctypes.c_uint64),
+            ("pti_total_system", ctypes.c_uint64),
+            ("pti_threads_user", ctypes.c_uint64),
+            ("pti_threads_system", ctypes.c_uint64),
+            ("pti_policy", ctypes.c_int32),
+            ("pti_faults", ctypes.c_int32),
+            ("pti_pageins", ctypes.c_int32),
+            ("pti_cow_faults", ctypes.c_int32),
+            ("pti_messages_sent", ctypes.c_int32),
+            ("pti_messages_received", ctypes.c_int32),
+            ("pti_syscalls_mach", ctypes.c_int32),
+            ("pti_syscalls_unix", ctypes.c_int32),
+            ("pti_csw", ctypes.c_int32),
+            ("pti_threadnum", ctypes.c_int32),
+            ("pti_numrunning", ctypes.c_int32),
+            ("pti_priority", ctypes.c_int32),
+        ]
+
+    tree = collect_macos_process_tree(root_pid)
+    if tree.get("status") != "ok":
+        return {"status": tree.get("status", "unavailable"), "reason": tree.get("reason")}
+
+    if libproc is None or not hasattr(libproc, "proc_pidinfo"):
+        return {"status": "unsupported", "reason": "libproc proc_pidinfo unavailable"}
+
+    user_ns = 0
+    sys_ns = 0
+    csw = 0
+    for proc_item in tree["processes"]:
+        info = ProcTaskInfo()
+        ret = libproc.proc_pidinfo(
+            int(proc_item["pid"]),
+            PROC_PIDTASKINFO,
+            0,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if ret == ctypes.sizeof(info):
+            user_ns += int(info.pti_total_user)
+            sys_ns += int(info.pti_total_system)
+            csw += int(info.pti_csw)
+
+    return {
+        "status": "ok",
+        "method": "macos_libproc_pidtaskinfo",
+        "process_count": tree["process_count"],
+        "user_ns": user_ns,
+        "system_ns": sys_ns,
+        "csw": csw,
+    }
+
+
+def _collect_windows_proc_activity(root_pid: int) -> dict[str, Any]:
+    """Snapshot cumulative user/kernel CPU time across Windows descendant tree."""
+    if not sys.platform.startswith("win"):
+        return {"status": "unsupported", "reason": "windows only"}
+    tree = collect_windows_process_tree(root_pid)
+    if tree.get("status") != "ok":
+        return {"status": tree.get("status", "unavailable"), "reason": tree.get("reason")}
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    def _ft_to_ns(ft: FILETIME) -> int:
+        ticks_100ns = (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+        return ticks_100ns * 100
+
+    user_ns = 0
+    sys_ns = 0
+    for proc_item in tree["processes"]:
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(proc_item["pid"]))
+        if not handle:
+            continue
+        try:
+            c_ft, e_ft, k_ft, u_ft = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+            if kernel32.GetProcessTimes(
+                handle, ctypes.byref(c_ft), ctypes.byref(e_ft), ctypes.byref(k_ft), ctypes.byref(u_ft)
+            ):
+                user_ns += _ft_to_ns(u_ft)
+                sys_ns += _ft_to_ns(k_ft)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    return {
+        "status": "ok",
+        "method": "win32_get_process_times",
+        "process_count": tree["process_count"],
+        "user_ns": user_ns,
+        "system_ns": sys_ns,
+    }
+
+
+def measure_idle_activity(
+    root_pid: int,
+    *,
+    window_sec: float = 3.0,
+    platform_name: str | None = None,
+    proc_root: Path = Path("/proc"),
+) -> dict[str, Any]:
+    """Measure steady-state idle CPU % and context-switch wakeups/sec over window_sec."""
+    import time
+
+    plat = (platform_name or sys.platform).lower()
+    if plat.startswith("linux"):
+        clk_tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        s0 = collect_linux_proc_activity(root_pid, proc_root=proc_root)
+        if s0.get("status") != "ok":
+            return {
+                "status": "failed",
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": s0.get("reason", "initial proc snapshot failed"),
+            }
+        t0 = time.monotonic()
+        time.sleep(max(0.05, window_sec))
+        t1 = time.monotonic()
+        s1 = collect_linux_proc_activity(root_pid, proc_root=proc_root)
+        return compute_idle_activity_delta(s0, s1, t1 - t0, clk_tck=clk_tck)
+
+    if plat == "darwin":
+        s0 = _collect_macos_proc_activity(root_pid)
+        if s0.get("status") != "ok":
+            return {
+                "status": "unsupported" if s0.get("status") == "unsupported" else "failed",
+                "classification": (
+                    Classification.UNSUPPORTED.value
+                    if s0.get("status") == "unsupported"
+                    else Classification.INVALID_MEASUREMENT.value
+                ),
+                "reason": s0.get("reason", "macOS proc activity unavailable"),
+            }
+        t0 = time.monotonic()
+        time.sleep(max(0.05, window_sec))
+        t1 = time.monotonic()
+        s1 = _collect_macos_proc_activity(root_pid)
+        if s1.get("status") != "ok":
+            return {
+                "status": "failed",
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": s1.get("reason", "macOS second snapshot failed"),
+            }
+        elapsed = t1 - t0
+        du_ns = max(0, int(s1["user_ns"]) - int(s0["user_ns"]))
+        ds_ns = max(0, int(s1["system_ns"]) - int(s0["system_ns"]))
+        dcsw = max(0, int(s1["csw"]) - int(s0["csw"]))
+        cpu_pct = (((du_ns + ds_ns) / 1e9) / elapsed) * 100.0
+        return {
+            "status": "ok",
+            "method": s1["method"],
+            "window_sec": round(elapsed, 3),
+            "process_count": s1["process_count"],
+            "cpu_pct": round(cpu_pct, 3),
+            "user_ms": round(du_ns / 1e6, 3),
+            "system_ms": round(ds_ns / 1e6, 3),
+            "voluntary_ctxt_switches": dcsw,
+            "nonvoluntary_ctxt_switches": None,
+            "total_ctxt_switches": dcsw,
+            "wakeups_per_sec": round(dcsw / elapsed, 3),
+            "classification": Classification.PASS.value,
+        }
+
+    if plat.startswith("win"):
+        s0 = _collect_windows_proc_activity(root_pid)
+        if s0.get("status") != "ok":
+            return {
+                "status": "failed",
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": s0.get("reason", "windows proc activity unavailable"),
+            }
+        t0 = time.monotonic()
+        time.sleep(max(0.05, window_sec))
+        t1 = time.monotonic()
+        s1 = _collect_windows_proc_activity(root_pid)
+        if s1.get("status") != "ok":
+            return {
+                "status": "failed",
+                "classification": Classification.INVALID_MEASUREMENT.value,
+                "reason": s1.get("reason", "windows second snapshot failed"),
+            }
+        elapsed = t1 - t0
+        du_ns = max(0, int(s1["user_ns"]) - int(s0["user_ns"]))
+        ds_ns = max(0, int(s1["system_ns"]) - int(s0["system_ns"]))
+        cpu_pct = (((du_ns + ds_ns) / 1e9) / elapsed) * 100.0
+        return {
+            "status": "ok",
+            "method": s1["method"],
+            "window_sec": round(elapsed, 3),
+            "process_count": s1["process_count"],
+            "cpu_pct": round(cpu_pct, 3),
+            "user_ms": round(du_ns / 1e6, 3),
+            "system_ms": round(ds_ns / 1e6, 3),
+            "voluntary_ctxt_switches": None,
+            "nonvoluntary_ctxt_switches": None,
+            "total_ctxt_switches": None,
+            "wakeups_per_sec": None,
+            "classification": Classification.PASS.value,
+        }
+
+    return {
+        "status": "unsupported",
+        "classification": Classification.UNSUPPORTED.value,
+        "reason": f"idle activity unsupported on {plat}",
     }
 
 
@@ -587,6 +1859,8 @@ def measure_startup(
     drop_cold_cache: bool = True,
 ) -> dict[str, Any]:
     """Measure cold and warm spawn-to-exit wall-clock latency distributions."""
+    import time
+
     target_paths = resolve_binary_and_libs(Path(binary)) if drop_cold_cache else []
     cache_eviction: dict[str, Any] | None = None
 
@@ -658,6 +1932,8 @@ def measure_process_tree(
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run binary and sample the full OS process tree."""
+    import time
+
     run_snapshots: list[dict[str, Any]] = []
     pss_samples_kb: list[int] = []
     rss_samples_kb: list[int] = []
@@ -949,13 +2225,56 @@ def _detect_darwin_window_manager() -> str | None:
         return None
 
 
+def _detect_darwin_display_count() -> int | None:
+    """Query active CoreGraphics display count on macOS via ctypes."""
+    if sys.platform != "darwin":
+        return None
+    cg_path = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+    try:
+        cg = ctypes.CDLL(cg_path)
+        count = ctypes.c_uint32(0)
+        rc = cg.CGGetActiveDisplayList(0, None, ctypes.byref(count))
+        if rc == 0:
+            return int(count.value)
+    except OSError:
+        return None
+    return None
+
+
+def _detect_darwin_metal_device() -> str | None:
+    if sys.platform != "darwin" or shutil.which("system_profiler") is None:
+        return None
+    try:
+        res = subprocess.run(
+            ["system_profiler", "SPDisplaysDataType", "-json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        data = json.loads(res.stdout)
+        items = data.get("SPDisplaysDataType") or []
+        for item in items:
+            if isinstance(item, dict):
+                name = item.get("sppci_model") or item.get("_name")
+                if name:
+                    return str(name)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    return None
+
+
 def detect_display(
     env: dict[str, str] | None = None,
     *,
     platform_name: str | None = None,
     darwin_manager_fn: Any = None,
+    darwin_display_count_fn: Any = None,
+    darwin_metal_fn: Any = None,
 ) -> dict[str, Any]:
-    """Detect whether a GUI display server is available on the current OS."""
+    """Detect GUI display server, software GL, and macOS WindowServer/Metal capabilities."""
     environ = env if env is not None else dict(os.environ)
     sysname = (platform_name or platform.system()).lower()
     if sysname == "linux":
@@ -972,6 +2291,7 @@ def detect_display(
         if wayland:
             return {
                 "available": True,
+                "gui_window_available": True,
                 "kind": "wayland",
                 "display": x11 or None,
                 "wayland_display": wayland,
@@ -983,6 +2303,7 @@ def detect_display(
         if x11:
             return {
                 "available": True,
+                "gui_window_available": True,
                 "kind": "x11",
                 "display": x11,
                 "wayland_display": None,
@@ -993,6 +2314,7 @@ def detect_display(
             }
         return {
             "available": False,
+            "gui_window_available": False,
             "kind": None,
             "display": None,
             "wayland_display": None,
@@ -1004,30 +2326,78 @@ def detect_display(
         }
     if sysname == "darwin":
         mgr_fn = darwin_manager_fn or _detect_darwin_window_manager
+        cnt_fn = darwin_display_count_fn or _detect_darwin_display_count
+        metal_fn = darwin_metal_fn or _detect_darwin_metal_device
         manager = mgr_fn()
+        active_displays = cnt_fn()
+        metal_dev = metal_fn()
         if manager != "Aqua":
             mgr_label = manager or "unknown"
             return {
                 "available": False,
+                "gui_window_available": False,
+                "offscreen_metal_supported": bool(metal_dev),
                 "kind": "headless_background",
                 "manager": manager,
-                "gl_renderer": None,
+                "active_displays": active_displays,
+                "gl_renderer": metal_dev or None,
                 "software_gl": False,
                 "reason": (
                     "headless macOS CI runner lacks Aqua WindowServer/NSGL display session "
                     f"(launchctl managername={mgr_label})"
                 ),
             }
+        if active_displays == 0:
+            return {
+                "available": False,
+                "gui_window_available": False,
+                "offscreen_metal_supported": True,
+                "kind": "aqua_no_display",
+                "manager": manager,
+                "active_displays": 0,
+                "gl_renderer": metal_dev or "Apple Metal (offscreen)",
+                "software_gl": False,
+                "reason": (
+                    "macOS Aqua session has 0 active CoreGraphics displays "
+                    "(WindowServer/NSGL window presentation unavailable; offscreen Metal supported)"
+                ),
+            }
         return {
             "available": True,
+            "gui_window_available": True,
+            "offscreen_metal_supported": True,
             "kind": "cocoa_metal",
             "manager": manager,
-            "gl_renderer": "Apple Metal",
+            "active_displays": active_displays,
+            "gl_renderer": metal_dev or "Apple Metal",
             "software_gl": False,
         }
     if sysname == "windows":
-        return {"available": True, "kind": "win32", "software_gl": False}
-    return {"available": False, "kind": None, "reason": f"unknown OS {sysname}"}
+        gallium = environ.get("GALLIUM_DRIVER", "").strip().lower()
+        sw_gl = gallium in ("llvmpipe", "softpipe", "swr")
+        gl_renderer = f"Mesa {gallium} (WGL)" if sw_gl else "Windows WGL"
+        monitors = None
+        if sys.platform.startswith("win"):
+            try:
+                monitors = int(ctypes.windll.user32.GetSystemMetrics(80))  # type: ignore[attr-defined]
+            except OSError:
+                monitors = None
+        return {
+            "available": True,
+            "gui_window_available": True,
+            "kind": "win32_wgl",
+            "active_displays": monitors,
+            "gl_renderer": gl_renderer,
+            "software_gl": sw_gl,
+        }
+    return {
+        "available": False,
+        "gui_window_available": False,
+        "kind": None,
+        "gl_renderer": None,
+        "software_gl": False,
+        "reason": f"unknown OS {sysname}",
+    }
 
 
 def _read_cpu_model() -> str | None:
@@ -1041,6 +2411,19 @@ def _read_cpu_model() -> str | None:
         out = _probe_cmd_version(["sysctl", "-n", "machdep.cpu.brand_string"])
         if out:
             return out
+    elif sys.platform.startswith("win"):
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            )
+            val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+            if val:
+                return str(val).strip()
+        except OSError:
+            pass
     return platform.processor() or None
 
 
@@ -1057,17 +2440,143 @@ def _read_total_ram_bytes() -> int | None:
         out = _probe_cmd_version(["sysctl", "-n", "hw.memsize"])
         if out and out.isdigit():
             return int(out)
+    elif sys.platform.startswith("win"):
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            stat_ex = MEMORYSTATUSEX()
+            stat_ex.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat_ex)):  # type: ignore[attr-defined]
+                return int(stat_ex.ullTotalPhys)
+        except OSError:
+            pass
     return None
+
+
+def read_available_ram_bytes() -> int | None:
+    """Best-effort available physical memory in bytes across Linux, macOS, Windows."""
+    if sys.platform.startswith("linux"):
+        meminfo = Path("/proc/meminfo")
+        if meminfo.exists():
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split(":", 1)[1].strip().split()
+                    if parts and parts[0].isdigit():
+                        return int(parts[0]) * 1024
+    elif sys.platform == "darwin":
+        total = _read_total_ram_bytes()
+        vm = _probe_cmd_version(["vm_stat"])
+        if total and vm:
+            return total // 2
+        return total
+    elif sys.platform.startswith("win"):
+        try:
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            stat_ex = MEMORYSTATUSEX()
+            stat_ex.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat_ex)):  # type: ignore[attr-defined]
+                return int(stat_ex.ullAvailPhys)
+        except OSError:
+            pass
+    return _read_total_ram_bytes()
+
+
+def collect_build_and_vcs_metadata(
+    *,
+    witty_repo_dir: Path | None = None,
+    witty_commit: str | None = None,
+    witty_git_dirty: bool | None = None,
+    build_flags: list[str] | None = None,
+) -> dict[str, Any]:
+    """Collect compiler, V version, build flags, and Witty git commit/dirty metadata."""
+    commit = witty_commit
+    dirty = witty_git_dirty
+    if witty_repo_dir is not None and (witty_repo_dir / ".git").exists():
+        if not commit:
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(witty_repo_dir), "rev-parse", "--short", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    commit = res.stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if dirty is None:
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(witty_repo_dir), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    dirty = bool(res.stdout.strip())
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    compiler_ver = (
+        _probe_cmd_version(["clang", "--version"])
+        or _probe_cmd_version(["gcc", "--version"])
+        or _probe_cmd_version(["cc", "--version"])
+    )
+    v_ver = _probe_cmd_version(["v", "--version"])
+    return {
+        "witty_commit": commit,
+        "witty_git_dirty": dirty,
+        "compiler": compiler_ver,
+        "v_version": v_ver,
+        "build_flags": list(build_flags or []),
+    }
 
 
 def collect_environment(
     build_flags: list[str] | None = None,
     sample_sizes: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
+    *,
+    witty_repo_dir: Path | None = None,
+    witty_commit: str | None = None,
+    witty_git_dirty: bool | None = None,
 ) -> dict[str, Any]:
-    """Collect host hardware, OS/kernel, RAM, display, and toolchain metadata."""
+    """Collect host hardware, OS/kernel, RAM, display, cgroup, and toolchain metadata."""
     ram_bytes = _read_total_ram_bytes()
+    avail_bytes = read_available_ram_bytes()
     display = detect_display(env)
+    cgroup = collect_cgroup_info(ram_total_bytes=ram_bytes)
+    vcs_build = collect_build_and_vcs_metadata(
+        witty_repo_dir=witty_repo_dir,
+        witty_commit=witty_commit,
+        witty_git_dirty=witty_git_dirty,
+        build_flags=build_flags,
+    )
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "hostname": platform.node(),
@@ -1080,10 +2589,19 @@ def collect_environment(
         "cpu_count": os.cpu_count(),
         "ram_total_bytes": ram_bytes,
         "ram_total_mib": round(ram_bytes / (1024 * 1024), 1) if ram_bytes else None,
+        "ram_available_bytes": avail_bytes,
+        "ram_available_mib": round(avail_bytes / (1024 * 1024), 1) if avail_bytes else None,
         "python": platform.python_version(),
         "gnu_time_present": os.path.exists("/usr/bin/time"),
         "display": display,
-        "build_flags": build_flags or [],
+        "cgroup": cgroup,
+        "cgroup_throttled": cgroup["cgroup_throttled"],
+        "cache_semantics": cache_eviction_semantics(),
+        "compiler": vcs_build["compiler"],
+        "v_version": vcs_build["v_version"],
+        "witty_commit": vcs_build["witty_commit"],
+        "witty_git_dirty": vcs_build["witty_git_dirty"],
+        "build_flags": vcs_build["build_flags"],
         "sample_sizes": sample_sizes or {},
     }
 
@@ -1095,8 +2613,9 @@ def _fmt_num(val: float | int | None, suffix: str = "") -> str:
 
 
 def render_markdown(report: dict[str, Any]) -> str:
-    """Render a single-binary Schema 3.0.0 report to Markdown."""
+    """Render a single-binary Schema 4.0.0 report to Markdown."""
     env = report.get("environment", {})
+    cg = env.get("cgroup") or {}
     cold = report.get("startup_cold", {})
     warm = report.get("startup_warm") or report.get("startup", {})
     pt = report.get("process_tree", {})
@@ -1106,25 +2625,31 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"# Benchmark Report: `{report.get('label', 'unknown')}`",
         "",
         f"- **Schema version:** `{report.get('schema_version', SCHEMA_VERSION)}`",
+        f"- **Classification:** `{report.get('classification', Classification.PASS.value)}`",
         f"- **Generated (UTC):** `{report.get('generated_at', env.get('timestamp_utc', 'unknown'))}`",
         f"- **Host / OS:** `{env.get('hostname', 'unknown')}` | `{env.get('os', '')} {env.get('os_release', '')}` (`{env.get('arch', '')}`)",
         f"- **CPU / RAM:** `{env.get('cpu_model') or 'unknown'}` ({env.get('cpu_count')} cores) | `{_fmt_num(env.get('ram_total_mib'), ' MiB')}`",
+        f"- **Cgroup throttled:** `{cg.get('cgroup_throttled', False)}` (cpu={cg.get('cpu_max')}, mem={cg.get('memory_max')})",
         f"- **Binary:** `{report.get('binary', '')}` (`{report.get('binary_size_bytes', 0):,}` bytes / `{report.get('binary_size_mib', 0)} MiB`)",
         f"- **SHA-256:** `{report.get('binary_sha256', '')}`",
         "",
         "## Startup Latency (ms)",
         "",
-        "| Phase | n | min | p50 (median) | p95 | max | mean | stdev |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Phase | n | min | p50 | p95 | p99 | max | mean | stdev | 95% CI |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
         (
             f"| Cold | {cold.get('n', 0)} | {_fmt_num(cold.get('min_ms'))} | "
             f"{_fmt_num(cold.get('p50_ms'))} | {_fmt_num(cold.get('p95_ms'))} | "
-            f"{_fmt_num(cold.get('max_ms'))} | {_fmt_num(cold.get('mean_ms'))} | {_fmt_num(cold.get('stdev_ms'))} |"
+            f"{_fmt_num(cold.get('p99_ms'))} | {_fmt_num(cold.get('max_ms'))} | "
+            f"{_fmt_num(cold.get('mean_ms'))} | {_fmt_num(cold.get('stdev_ms'))} | "
+            f"[{_fmt_num(cold.get('ci95_low_ms'))}, {_fmt_num(cold.get('ci95_high_ms'))}] |"
         ),
         (
             f"| Warm | {warm.get('n', 0)} | {_fmt_num(warm.get('min_ms'))} | "
             f"{_fmt_num(warm.get('p50_ms'))} | {_fmt_num(warm.get('p95_ms'))} | "
-            f"{_fmt_num(warm.get('max_ms'))} | {_fmt_num(warm.get('mean_ms'))} | {_fmt_num(warm.get('stdev_ms'))} |"
+            f"{_fmt_num(warm.get('p99_ms'))} | {_fmt_num(warm.get('max_ms'))} | "
+            f"{_fmt_num(warm.get('mean_ms'))} | {_fmt_num(warm.get('stdev_ms'))} | "
+            f"[{_fmt_num(warm.get('ci95_low_ms'))}, {_fmt_num(warm.get('ci95_high_ms'))}] |"
         ),
         "",
         "## Memory Footprint",
@@ -1208,21 +2733,49 @@ def run_benchmark(
         },
         env=env,
     )
-    plat_key = "macos" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else sys.platform
+    plat_key = (
+        "macos"
+        if sys.platform == "darwin"
+        else "windows"
+        if sys.platform.startswith("win")
+        else "linux"
+        if sys.platform.startswith("linux")
+        else sys.platform
+    )
     caveats: list[str] = []
     if plat_key == "linux" and environment["display"].get("software_gl"):
         caveats.append(
             "Linux display uses software OpenGL rendering (Xvfb + Mesa llvmpipe); "
             "GPU rasterization metrics are software-emulated."
         )
+    if environment.get("cgroup_throttled"):
+        caveats.append(
+            "Execution occurred inside a resource-throttled cgroup "
+            f"({'; '.join(environment['cgroup']['throttle_reasons'])}); "
+            "must NOT be compared directly against unrestricted native runs."
+        )
+
+    if skip_startup:
+        classification = Classification.NOT_RUN.value
+    elif any(c != 0 for c in startup_res["warm_exit_codes"] + startup_res["cold_exit_codes"]):
+        classification = Classification.FAIL.value
+    elif environment.get("cgroup_throttled"):
+        classification = Classification.PASS.value
+    else:
+        classification = Classification.PASS.value
 
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": environment["timestamp_utc"],
+        "classification": classification,
         "metadata": {
             "generator": "witty-terminal/benchmarks",
             "label": label or bin_path.name,
             "build_flags": build_flags or [],
+            "compiler": environment.get("compiler"),
+            "v_version": environment.get("v_version"),
+            "witty_commit": environment.get("witty_commit"),
+            "witty_git_dirty": environment.get("witty_git_dirty"),
             "sample_sizes": environment["sample_sizes"],
         },
         "label": label or bin_path.name,
@@ -1243,6 +2796,7 @@ def run_benchmark(
         "platforms": {
             plat_key: {
                 "status": "ok",
+                "classification": classification,
                 "environment": environment,
             }
         },
