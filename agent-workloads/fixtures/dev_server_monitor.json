@@ -1,0 +1,36 @@
+{
+  "id": "dev_server_monitor",
+  "title": "Dev Server Monitor",
+  "category": "daemon_stream",
+  "interactive": false,
+  "expected_signal": "ERROR 500 /api/v1/sessions: connection pool exhausted after 5000ms",
+  "raw_pty_chunks": [
+    "2026-04-01T10:00:00Z INFO server listening on http://127.0.0.1:4173\r\n",
+    "2026-04-01T10:00:05Z DEBUG GET /healthz 200 0.4ms\r\n",
+    "2026-04-01T10:00:10Z DEBUG GET /healthz 200 0.3ms\r\n",
+    "2026-04-01T10:00:15Z DEBUG GET /healthz 200 0.4ms\r\n",
+    "2026-04-01T10:00:20Z DEBUG GET /assets/app.js 200 1.1ms\r\n",
+    "2026-04-01T10:00:25Z DEBUG GET /healthz 200 0.3ms\r\n",
+    "2026-04-01T10:00:30Z \u001b[36mINFO\u001b[0m hot-reload applied: src/routes/sessions.ts\r\n",
+    "2026-04-01T10:00:32Z \u001b[31mERROR\u001b[0m 500 POST /api/v1/sessions: connection pool exhausted after 5000ms\r\n",
+    "  at Pool.acquire (db/pool.ts:94:15)\r\n"
+  ],
+  "plain_snapshot_lines": [
+    "2026-04-01T10:00:00Z INFO server listening on http://127.0.0.1:4173",
+    "2026-04-01T10:00:05Z DEBUG GET /healthz 200 0.4ms",
+    "2026-04-01T10:00:10Z DEBUG GET /healthz 200 0.3ms",
+    "2026-04-01T10:00:15Z DEBUG GET /healthz 200 0.4ms",
+    "2026-04-01T10:00:20Z DEBUG GET /assets/app.js 200 1.1ms",
+    "2026-04-01T10:00:25Z DEBUG GET /healthz 200 0.3ms",
+    "2026-04-01T10:00:30Z INFO hot-reload applied: src/routes/sessions.ts",
+    "2026-04-01T10:00:32Z ERROR 500 POST /api/v1/sessions: connection pool exhausted after 5000ms",
+    "  at Pool.acquire (db/pool.ts:94:15)"
+  ],
+  "diff_delta_lines": [
+    "+ 2026-04-01T10:00:32Z ERROR 500 POST /api/v1/sessions: connection pool exhausted after 5000ms",
+    "+   at Pool.acquire (db/pool.ts:94:15)"
+  ],
+  "structured_events": [
+    {"type": "http_error", "status": 500, "method": "POST", "path": "/api/v1/sessions", "message": "connection pool exhausted after 5000ms", "location": "db/pool.ts:94:15"}
+  ]
+}

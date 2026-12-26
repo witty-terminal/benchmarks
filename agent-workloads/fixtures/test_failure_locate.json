@@ -1,0 +1,34 @@
+{
+  "id": "test_failure_locate",
+  "title": "Test Failure Locate",
+  "category": "testing",
+  "interactive": false,
+  "expected_signal": "FAIL parser_scrollback_test.v:64 expected=1000000 actual=999999",
+  "raw_pty_chunks": [
+    "\u001b[32mPASS\u001b[0m benchlib/stats_test.v (14 assertions, 2.1 ms)\r\n",
+    "\u001b[32mPASS\u001b[0m benchlib/env_test.v (11 assertions, 1.4 ms)\r\n",
+    "\u001b[31mFAIL\u001b[0m benchlib/parser_scrollback_test.v:64: test_cold_tier_roundtrip\r\n",
+    "  expected: 1000000\r\n",
+    "  actual  : 999999\r\n",
+    "  backtrace: benchlib/parser_scrollback_test.v:64 -> vte/scrollback.v:311\r\n",
+    "\u001b[31mSummary: 2 passed, 1 failed\u001b[0m\r\n"
+  ],
+  "plain_snapshot_lines": [
+    "PASS benchlib/stats_test.v (14 assertions, 2.1 ms)",
+    "PASS benchlib/env_test.v (11 assertions, 1.4 ms)",
+    "FAIL benchlib/parser_scrollback_test.v:64: test_cold_tier_roundtrip",
+    "  expected: 1000000",
+    "  actual  : 999999",
+    "  backtrace: benchlib/parser_scrollback_test.v:64 -> vte/scrollback.v:311",
+    "Summary: 2 passed, 1 failed"
+  ],
+  "diff_delta_lines": [
+    "+ FAIL benchlib/parser_scrollback_test.v:64: test_cold_tier_roundtrip",
+    "+   expected: 1000000",
+    "+   actual  : 999999"
+  ],
+  "structured_events": [
+    {"type": "suite_summary", "passed": 2, "failed": 1},
+    {"type": "test_failure", "file": "benchlib/parser_scrollback_test.v", "line": 64, "test": "test_cold_tier_roundtrip", "expected": "1000000", "actual": "999999"}
+  ]
+}

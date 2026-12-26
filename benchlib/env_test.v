@@ -1,0 +1,206 @@
+module benchlib
+
+import json2
+import os
+
+fn make_temp_dir(prefix string) string {
+	d := os.join_path(os.temp_dir(), '${prefix}_${os.getpid()}')
+	os.mkdir_all(d) or { panic(err) }
+	return d
+}
+
+fn test_collect_cgroup_v2_throttled_and_unlimited() {
+	root := make_temp_dir('bench_cg_v2')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	sys_cg := os.join_path(root, 'sys_fs_cgroup')
+	leaf := os.join_path(sys_cg, 'user.slice', 'scope.bench')
+	os.mkdir_all(leaf) or { assert false }
+	proc_cg := os.join_path(root, 'self_cgroup')
+	os.write_file(proc_cg, '0::/user.slice/scope.bench\n') or { assert false }
+	os.write_file(os.join_path(leaf, 'cpu.max'), '400000 100000\n') or { assert false }
+	os.write_file(os.join_path(leaf, 'memory.max'), '${i64(4) * 1024 * 1024 * 1024}\n') or {
+		assert false
+	}
+	os.write_file(os.join_path(leaf, 'memory.high'), '${i64(3) * 1024 * 1024 * 1024}\n') or {
+		assert false
+	}
+	os.write_file(os.join_path(leaf, 'pids.max'), '512\n') or { assert false }
+
+	info := collect_cgroup_info(
+		proc_self_cgroup: proc_cg
+		sys_fs_cgroup:    sys_cg
+		ram_total_bytes:  i64(16) * 1024 * 1024 * 1024
+		platform_name:    'linux'
+	)
+	assert (info['cgroup_version'] or { json2.Any(0) }).int() == 2
+	assert (info['cgroup_throttled'] or { json2.Any(false) }).bool() == true
+	assert (info['cpu_quota'] or { json2.Any(0.0) }).f64() == 400.0
+	assert (info['pids_max'] or { json2.Any('') }).str() == '512'
+
+	// Unlimited case
+	os.write_file(os.join_path(leaf, 'cpu.max'), 'max 100000\n') or { assert false }
+	os.write_file(os.join_path(leaf, 'memory.max'), 'max\n') or { assert false }
+	os.write_file(os.join_path(leaf, 'memory.high'), 'max\n') or { assert false }
+	os.write_file(os.join_path(leaf, 'pids.max'), 'max\n') or { assert false }
+	unlim := collect_cgroup_info(
+		proc_self_cgroup: proc_cg
+		sys_fs_cgroup:    sys_cg
+		ram_total_bytes:  i64(16) * 1024 * 1024 * 1024
+		platform_name:    'linux'
+	)
+	assert (unlim['cgroup_throttled'] or { json2.Any(true) }).bool() == false
+}
+
+fn test_collect_cgroup_v1_throttled() {
+	root := make_temp_dir('bench_cg_v1')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	sys_cg := os.join_path(root, 'sys_fs_cgroup')
+	cpu_dir := os.join_path(sys_cg, 'cpu', 'bench')
+	mem_dir := os.join_path(sys_cg, 'memory', 'bench')
+	os.mkdir_all(cpu_dir) or { assert false }
+	os.mkdir_all(mem_dir) or { assert false }
+	proc_cg := os.join_path(root, 'self_cgroup')
+	os.write_file(proc_cg, '5:cpu:/bench\n4:memory:/bench\n') or { assert false }
+	os.write_file(os.join_path(cpu_dir, 'cpu.cfs_quota_us'), '200000\n') or { assert false }
+	os.write_file(os.join_path(cpu_dir, 'cpu.cfs_period_us'), '100000\n') or { assert false }
+	os.write_file(os.join_path(mem_dir, 'memory.limit_in_bytes'), '${i64(2) * 1024 * 1024 * 1024}\n') or {
+		assert false
+	}
+
+	info := collect_cgroup_info(
+		proc_self_cgroup: proc_cg
+		sys_fs_cgroup:    sys_cg
+		ram_total_bytes:  i64(16) * 1024 * 1024 * 1024
+		platform_name:    'linux'
+	)
+	assert (info['cgroup_version'] or { json2.Any(0) }).int() == 1
+	assert (info['cgroup_throttled'] or { json2.Any(false) }).bool() == true
+	assert (info['cpu_quota'] or { json2.Any(0.0) }).f64() == 200.0
+}
+
+fn test_cache_eviction_and_display_backend_detection() {
+	lin_cache := cache_eviction_semantics('linux')
+	assert (lin_cache['method'] or { json2.Any('') }).str() == 'posix_fadvise(POSIX_FADV_DONTNEED)'
+	mac_cache := cache_eviction_semantics('macos')
+	assert (mac_cache['method'] or { json2.Any('') }).str() == 'unprivileged_first_run_no_purge'
+	win_cache := cache_eviction_semantics('windows')
+	assert (win_cache['method'] or { json2.Any('') }).str() == 'unprivileged_first_run_no_standby_purge'
+
+	wl := detect_display(
+		platform_name: 'linux'
+		env:           {
+			'WAYLAND_DISPLAY': 'wayland-0'
+		}
+	)
+	assert (wl['display_backend'] or { json2.Any('') }).str() == 'native_wayland'
+
+	hwl := detect_display(
+		platform_name: 'linux'
+		env:           {
+			'WAYLAND_DISPLAY': 'witty-bench-wayland-0'
+			'WESTON_BACKEND':  'headless'
+		}
+	)
+	assert (hwl['display_backend'] or { json2.Any('') }).str() == 'headless_wayland'
+
+	xvfb := detect_display(
+		platform_name: 'linux'
+		env:           {
+			'DISPLAY':     ':99'
+			'LIBGL_ALWAYS_SOFTWARE': '1'
+		}
+	)
+	assert (xvfb['display_backend'] or { json2.Any('') }).str() == 'xvfb'
+
+	mac_blocked := detect_display(
+		platform_name:      'macos'
+		env:                map[string]string{}
+		darwin_manager_fn:  fn () ?string {
+			return 'Background'
+		}
+		darwin_displays_fn: fn () ?int {
+			return 0
+		}
+		darwin_metal_fn:    fn () ?string {
+			return 'Paravirtual Display'
+		}
+	)
+	assert (mac_blocked['gui_window_available'] or { json2.Any(true) }).bool() == false
+	assert (mac_blocked['offscreen_metal_supported'] or { json2.Any(false) }).bool() == true
+	assert (mac_blocked['display_backend'] or { json2.Any('') }).str() == 'headless_background'
+}
+
+fn test_proc_collectors_across_platforms() {
+	// Mock Linux /proc tree
+	root := make_temp_dir('bench_proc_lin')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	p100 := os.join_path(root, '100')
+	p101 := os.join_path(root, '101')
+	os.mkdir_all(p100) or { assert false }
+	os.mkdir_all(p101) or { assert false }
+	os.write_file(os.join_path(p100, 'stat'), '100 (witty) S 1 100 100 0 -1 0 0 0 0 0 50 10 0 0 20 0 1 0 0 0 0\n') or {
+		assert false
+	}
+	os.write_file(os.join_path(p100, 'smaps_rollup'), 'Rss: 30720 kB\nPss: 24576 kB\n') or {
+		assert false
+	}
+	os.write_file(os.join_path(p100, 'status'), 'VmRSS: 30720 kB\nvoluntary_ctxt_switches: 40\nnonvoluntary_ctxt_switches: 5\n') or {
+		assert false
+	}
+	os.write_file(os.join_path(p101, 'stat'), '101 (zsh) S 100 101 101 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 0 0 0\n') or {
+		assert false
+	}
+	os.write_file(os.join_path(p101, 'status'), 'VmRSS: 4096 kB\nvoluntary_ctxt_switches: 12\nnonvoluntary_ctxt_switches: 1\n') or {
+		assert false
+	}
+
+	lin := collect_linux_process_tree(100, root)
+	assert (lin['status'] or { json2.Any('') }).str() == 'ok'
+	assert (lin['process_count'] or { json2.Any(0) }).int() == 2
+	assert (lin['total_rss_kb'] or { json2.Any(0) }).int() == 34816
+	assert (lin['total_pss_kb'] or { json2.Any(0) }).int() == 24576
+
+	// Mock macOS ps output
+	mac_ps := '  200     1 40960 /Applications/Witty.app/Contents/MacOS/witty\n  201   200  4096 /bin/zsh\n'
+	mac := collect_macos_process_tree(200, mac_ps)
+	assert (mac['status'] or { json2.Any('') }).str() == 'ok'
+	assert (mac['total_rss_kb'] or { json2.Any(0) }).int() == 45056
+
+	// Mock Windows toolhelp snapshot
+	win := collect_windows_process_tree(300, [
+		WinProcRow{ pid: 300, ppid: 1, comm: 'witty.exe', rss_kb: 51200, private_kb: 40960 },
+		WinProcRow{ pid: 301, ppid: 300, comm: 'conhost.exe', rss_kb: 8192, private_kb: 6144 },
+	])
+	assert (win['status'] or { json2.Any('') }).str() == 'ok'
+	assert (win['process_count'] or { json2.Any(0) }).int() == 2
+	assert (win['total_rss_kb'] or { json2.Any(0) }).int() == 59392
+}
+
+fn test_idle_activity_delta_computation() {
+	snap0 := {
+		'status':                     json2.Any('ok')
+		'utime_ticks':                json2.Any(i64(80))
+		'stime_ticks':                json2.Any(i64(20))
+		'voluntary_ctxt_switches':    json2.Any(50)
+		'nonvoluntary_ctxt_switches': json2.Any(5)
+	}
+	snap1 := {
+		'status':                     json2.Any('ok')
+		'utime_ticks':                json2.Any(i64(88))
+		'stime_ticks':                json2.Any(i64(22))
+		'voluntary_ctxt_switches':    json2.Any(75)
+		'nonvoluntary_ctxt_switches': json2.Any(7)
+	}
+	delta := compute_idle_activity_delta(snap0, snap1, 5.0, 100)
+	assert (delta['status'] or { json2.Any('') }).str() == 'ok'
+	assert (delta['classification'] or { json2.Any('') }).str() == 'PASS'
+	assert (delta['cpu_pct'] or { json2.Any(0.0) }).f64() == 2.0
+	assert (delta['wakeups_per_sec'] or { json2.Any(0.0) }).f64() == 5.0
+	assert (delta['total_ctxt_switches'] or { json2.Any(0) }).int() == 27
+}

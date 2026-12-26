@@ -87,7 +87,7 @@ jobs:
           sha=$(git -C witty rev-parse --short HEAD)
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Install build deps, Xvfb, Kitty, and Alacritty
+      - name: Install build deps, Xvfb, Kitty, Alacritty, Foot, and XTerm
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
@@ -96,7 +96,7 @@ jobs:
             libxml2-dev libpng-dev zlib1g-dev libbz2-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libwayland-dev wayland-protocols \
             libegl-dev libgl-dev libgl1-mesa-dri mesa-utils fonts-dejavu-core \
-            dbus-daemon xvfb kitty alacritty
+            dbus-daemon xvfb kitty alacritty foot xterm
 
       - name: Install Ghostty 1.4.0 (ubuntu-26.04)
         run: |
@@ -150,7 +150,7 @@ jobs:
         run: |
           mkdir -p results
           xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" dbus-run-session -- \
-            python3 benchmarks/terminal_bench.py \
+            v run benchmarks/terminal_bench.vsh \
               --runs "$RUNS" \
               --cold-runs 1 \
               --warmup 1 \
@@ -277,7 +277,7 @@ jobs:
           ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
         run: |
           mkdir -p results
-          python3 benchmarks/terminal_bench.py \
+          v run benchmarks/terminal_bench.vsh \
             --runs "$RUNS" \
             --cold-runs 1 \
             --warmup 1 \
@@ -390,7 +390,7 @@ jobs:
           ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
         run: |
           mkdir -p results
-          python3 benchmarks/terminal_bench.py \
+          v run benchmarks/terminal_bench.vsh \
             --runs "$RUNS" \
             --cold-runs 1 \
             --warmup 1 \
@@ -457,10 +457,30 @@ jobs:
           name: windows-benchmark-results
           path: downloaded
 
+      - name: Build pinned V toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
+            clang git make ca-certificates
+          v_ref="e83d5a08c41121a418b345bf2a88f47d84eef025"
+          vc_ref="dcf7c6cafab57381d087aa7d63de2e22e229cf6f"
+          v_root="$RUNNER_TEMP/v"
+          vc_mirror="$RUNNER_TEMP/vc-mirror"
+          git init --quiet "$v_root"
+          git -C "$v_root" remote add origin https://github.com/vlang/v.git
+          git -C "$v_root" fetch --quiet --depth 1 origin "$v_ref"
+          git -C "$v_root" checkout --quiet --detach FETCH_HEAD
+          git init --quiet --bare "$vc_mirror"
+          git -C "$vc_mirror" fetch --quiet --depth 1 https://github.com/vlang/vc "${vc_ref}:refs/heads/master"
+          git clone --quiet --branch master "file://$vc_mirror" "$v_root/vc"
+          make -C "$v_root" CC=clang VFLAGS='-cc clang'
+          echo "$v_root" >> "$GITHUB_PATH"
+
       - name: Merge Linux, macOS, and Windows artifacts into Schema 4.0.0 report
         run: |
           mkdir -p out
-          python3 benchmarks/generate_report.py \
+          v run benchmarks/generate_report.vsh \
             --linux downloaded/linux.json \
             --macos downloaded/macos.json \
             --windows downloaded/windows.json \

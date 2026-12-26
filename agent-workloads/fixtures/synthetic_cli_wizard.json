@@ -1,0 +1,27 @@
+{
+  "id": "synthetic_cli_wizard",
+  "title": "Synthetic CLI Wizard",
+  "category": "interactive_tui",
+  "interactive": true,
+  "expected_signal": "Select target backend: [x] wayland  [ ] x11  [ ] headless",
+  "raw_pty_chunks": [
+    "\u001b[2J\u001b[H\u001b[1mWitty Setup Wizard (Step 2/3)\u001b[0m\r\nSelect target backend:\r\n  [ ] wayland\r\n  [>] x11\r\n  [ ] headless\r\n",
+    "\u001b[4;3H[ ]\u001b[3;3H[>]",
+    "\u001b[3;3H[x]\u001b[6;1HPress Enter to continue..."
+  ],
+  "plain_snapshot_lines": [
+    "Witty Setup Wizard (Step 2/3)",
+    "Select target backend:",
+    "  [x] wayland",
+    "  [ ] x11",
+    "  [ ] headless",
+    "Press Enter to continue..."
+  ],
+  "diff_delta_lines": [
+    "-   [>] x11",
+    "+   [x] wayland"
+  ],
+  "structured_events": [
+    {"type": "tui_wizard", "step": 2, "total_steps": 3, "question": "Select target backend", "selected": "wayland", "options": ["wayland", "x11", "headless"], "ready": true}
+  ]
+}

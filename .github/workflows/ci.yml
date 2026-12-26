@@ -14,73 +14,91 @@ on:
     branches: [main]
 
 jobs:
-  python-harness:
-    name: Python Unit Tests & Harness Verification
+  v-harness:
+    name: Pure-V Unit Tests & Harness Verification
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
+    env:
+      V_C_ERROR_BUG_REPORT_DISABLED: "1"
     steps:
       - name: Checkout benchmarks
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: Bytecode compile, unit tests, and report check
+      - name: Install clang and build deps
         run: |
-          python3 -m py_compile bench.py vte_bench.py terminal_bench.py generate_report.py \
-            tests/test_bench.py tests/test_vte_bench.py tests/test_terminal_bench.py tests/test_generate_report.py
-          python3 -m unittest discover -s tests -v
-          python3 generate_report.py --check
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
+            clang git make ca-certificates
 
-      - name: Verify Action SHA pinning and zero em/en dashes
+      - name: Build pinned V toolchain
         run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
+          set -euo pipefail
+          v_ref="e83d5a08c41121a418b345bf2a88f47d84eef025"
+          vc_ref="dcf7c6cafab57381d087aa7d63de2e22e229cf6f"
+          v_root="$RUNNER_TEMP/v"
+          vc_mirror="$RUNNER_TEMP/vc-mirror"
+          git init --quiet "$v_root"
+          git -C "$v_root" remote add origin https://github.com/vlang/v.git
+          git -C "$v_root" fetch --quiet --depth 1 origin "$v_ref"
+          git -C "$v_root" checkout --quiet --detach FETCH_HEAD
+          git init --quiet --bare "$vc_mirror"
+          git -C "$vc_mirror" fetch --quiet --depth 1 https://github.com/vlang/vc "${vc_ref}:refs/heads/master"
+          git clone --quiet --branch master "file://$vc_mirror" "$v_root/vc"
+          make -C "$v_root" CC=clang VFLAGS='-cc clang'
+          "$v_root/v" version
+          echo "$v_root" >> "$GITHUB_PATH"
 
-          sha_re = re.compile(r"^\s*-?\s*uses:\s+[^@\s]+@([0-9a-f]{40})\b")
-          uses_line_re = re.compile(r"^\s*-?\s*uses:\s+")
-          for wf in Path(".github/workflows").glob("*.yml"):
-              for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), 1):
-                  if uses_line_re.match(line):
-                      if not sha_re.match(line):
-                          raise SystemExit(f"Unpinned action in {wf}:{lineno}: {line}")
-
-          for path in Path(".").rglob("*"):
-              if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts:
-                  continue
-              if path.suffix in (".py", ".md", ".yml", ".yaml", ".txt"):
-                  text = path.read_text(encoding="utf-8")
-                  if "\u2014" in text or "\u2013" in text:
-                      raise SystemExit(f"Em-dash or en-dash found in {path}")
-          print("All workflow actions are 40-char SHA pinned and zero em/en dashes found.")
-          PY
-
-      - name: Smoke test bench.py, vte_bench.py, and terminal_bench.py
+      - name: V typecheck, unit tests, and report validation
         run: |
-          python3 bench.py /bin/true --runs 3 --cold-runs 1 --warmup 1 --rss-runs 1 \
-            --label ci-smoke --output /tmp/ci-bench-smoke.json --md-out /tmp/ci-bench-smoke.md
-          python3 vte_bench.py --scale 0.002 --out-dir /tmp/ci-payloads --output /tmp/ci-vte-smoke.json
-          python3 terminal_bench.py --probe-only --payload-scale 0.002 \
+          v -check bench.vsh
+          v -check vte_bench.vsh
+          v -check terminal_bench.vsh
+          v -check generate_report.vsh
+          v -check agent_workloads.vsh
+          v -stats test benchlib
+          v run generate_report.vsh --check
+
+      - name: Verify Action SHA pinning, zero em/en dashes, and repo hygiene
+        run: |
+          set -euo pipefail
+          for wf in .github/workflows/*.yml; do
+            if grep -nE '^\s*-?\s*uses:' "$wf" | grep -qvE '@[0-9a-f]{40}\b'; then
+              echo "Unpinned action found in $wf" >&2
+              exit 1
+            fi
+          done
+          if grep -rnP '[\x{2013}\x{2014}]' --exclude-dir=.git \
+            --include='*.v' --include='*.vsh' --include='*.md' \
+            --include='*.yml' --include='*.yaml' --include='*.json' \
+            --include='*.txt' .; then
+            echo "Em-dash or en-dash found in repository files" >&2
+            exit 1
+          fi
+          if grep -rnE '\b(systemd[-]run|f[l]ock)\b' --exclude-dir=.git \
+            --include='*.v' --include='*.vsh' \
+            --include='*.yml' --include='*.yaml' .; then
+            echo "Disallowed process-wrapper call found in repository scripts" >&2
+            exit 1
+          fi
+          echo "SHA pinning, zero em/en dashes, and script hygiene checks passed."
+
+      - name: Smoke test Schema 4.0.0 .vsh runners
+        run: |
+          set -euo pipefail
+          v run bench.vsh --runs 3 --cold-runs 1 --warmup 1 --rss-runs 1 \
+            --label ci-smoke --output /tmp/ci-bench-smoke.json --md-out /tmp/ci-bench-smoke.md /bin/true
+          v run vte_bench.vsh --scale 0.002 --out-dir /tmp/ci-payloads --output /tmp/ci-vte-smoke.json
+          v run terminal_bench.vsh --probe-only --payload-scale 0.002 \
             --output /tmp/ci-term-probe.json --md-out /tmp/ci-term-probe.md --csv-out /tmp/ci-term-probe.csv
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          b = json.loads(Path("/tmp/ci-bench-smoke.json").read_text(encoding="utf-8"))
-          assert b["schema_version"] == "4.0.0"
-          assert b["startup_warm"]["n"] == 3
-          assert b["startup_cold"]["n"] == 1
-          assert "p99_ms" in b["startup_warm"]
-          assert "ci95_low_ms" in b["startup_warm"]
-          assert "cgroup" in b["environment"]
-
-          t = json.loads(Path("/tmp/ci-term-probe.json").read_text(encoding="utf-8"))
-          assert t["schema_version"] == "4.0.0"
-          assert "linux" in t["platforms"]
-          assert "macos" in t["platforms"]
-          assert "windows" in t["platforms"]
-          assert "experimental_design" in t["metadata"]
-          assert Path("/tmp/ci-term-probe.md").is_file()
-          assert Path("/tmp/ci-term-probe.csv").is_file()
-          print("Schema 4.0.0 smoke checks passed.")
-          PY
+          v run agent_workloads.vsh --output /tmp/ci-agent-workloads.json --markdown /tmp/ci-agent-workloads.md
+          test -s /tmp/ci-bench-smoke.json
+          test -s /tmp/ci-vte-smoke.json
+          test -s /tmp/ci-term-probe.json
+          test -s /tmp/ci-term-probe.md
+          test -s /tmp/ci-term-probe.csv
+          test -s /tmp/ci-agent-workloads.json
+          test -s /tmp/ci-agent-workloads.md
+          v run generate_report.vsh --input /tmp/ci-term-probe.json \
+            --output /tmp/ci-term-probe-out.json --md-out /tmp/ci-term-probe-out.md --csv-out /tmp/ci-term-probe-out.csv

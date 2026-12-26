@@ -1,0 +1,38 @@
+{
+  "id": "compiler_error_parse",
+  "title": "Compiler Error Parse",
+  "category": "diagnostics",
+  "interactive": false,
+  "expected_signal": "src/vte/parser.v:142:18 error: cannot assign `u32` to `u8`",
+  "raw_pty_chunks": [
+    "\u001b[1mcompiling src/vte/parser.v...\u001b[0m\r\n",
+    "\u001b[31msrc/vte/parser.v:142:18: error:\u001b[0m cannot assign type `u32` to `u8`\r\n",
+    "  140 | fn decode_utf8(cp u32) u8 {\r\n",
+    "  141 | \tmut out := u8(0)\r\n",
+    "  142 | \tout = cp\r\n",
+    "      | \t      \u001b[31m~~\u001b[0m\r\n",
+    "  143 | \treturn out\r\n",
+    "\u001b[33msrc/vte/parser.v:198:5: warning:\u001b[0m unused variable `mask`\r\n",
+    "\u001b[31msrc/renderer/atlas.v:87:9: error:\u001b[0m undefined ident: `glyph_stride`\r\n"
+  ],
+  "plain_snapshot_lines": [
+    "compiling src/vte/parser.v...",
+    "src/vte/parser.v:142:18: error: cannot assign type `u32` to `u8`",
+    "  140 | fn decode_utf8(cp u32) u8 {",
+    "  141 | \tmut out := u8(0)",
+    "  142 | \tout = cp",
+    "      | \t      ~~",
+    "  143 | \treturn out",
+    "src/vte/parser.v:198:5: warning: unused variable `mask`",
+    "src/renderer/atlas.v:87:9: error: undefined ident: `glyph_stride`"
+  ],
+  "diff_delta_lines": [
+    "+ src/vte/parser.v:142:18: error: cannot assign type `u32` to `u8`",
+    "+ src/renderer/atlas.v:87:9: error: undefined ident: `glyph_stride`"
+  ],
+  "structured_events": [
+    {"type": "diagnostic", "severity": "error", "file": "src/vte/parser.v", "line": 142, "col": 18, "message": "cannot assign type `u32` to `u8`"},
+    {"type": "diagnostic", "severity": "warning", "file": "src/vte/parser.v", "line": 198, "col": 5, "message": "unused variable `mask`"},
+    {"type": "diagnostic", "severity": "error", "file": "src/renderer/atlas.v", "line": 87, "col": 9, "message": "undefined ident: `glyph_stride`"}
+  ]
+}

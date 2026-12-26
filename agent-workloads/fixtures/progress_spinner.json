@@ -1,0 +1,29 @@
+{
+  "id": "progress_spinner",
+  "title": "Progress Spinner",
+  "category": "redraw_churn",
+  "interactive": false,
+  "expected_signal": "Sync complete: 1280 packages verified (0 errors)",
+  "raw_pty_chunks": [
+    "\r\u001b[2K| Indexing artifacts (12%)",
+    "\r\u001b[2K/ Indexing artifacts (24%)",
+    "\r\u001b[2K- Indexing artifacts (36%)",
+    "\r\u001b[2K\\ Indexing artifacts (48%)",
+    "\r\u001b[2K| Indexing artifacts (60%)",
+    "\r\u001b[2K/ Indexing artifacts (72%)",
+    "\r\u001b[2K- Indexing artifacts (84%)",
+    "\r\u001b[2K\\ Indexing artifacts (96%)",
+    "\r\u001b[2K| Indexing artifacts (100%)\r\n",
+    "\u001b[32mSync complete: 1280 packages verified (0 errors)\u001b[0m\r\n"
+  ],
+  "plain_snapshot_lines": [
+    "| Indexing artifacts (100%)",
+    "Sync complete: 1280 packages verified (0 errors)"
+  ],
+  "diff_delta_lines": [
+    "+ Sync complete: 1280 packages verified (0 errors)"
+  ],
+  "structured_events": [
+    {"type": "task_complete", "verified": 1280, "errors": 0, "summary": "Sync complete: 1280 packages verified (0 errors)"}
+  ]
+}

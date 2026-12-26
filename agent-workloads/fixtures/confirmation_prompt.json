@@ -1,0 +1,27 @@
+{
+  "id": "confirmation_prompt",
+  "title": "Confirmation Prompt",
+  "category": "interactive_prompt",
+  "interactive": true,
+  "expected_signal": "Proceed with deleting 3 stale worktrees? [y/N]:",
+  "raw_pty_chunks": [
+    "\u001b[1mPre-flight worktree cleanup summary:\u001b[0m\r\n",
+    "  - wt-m31-archive (clean, merged)\r\n",
+    "  - wt-m32-scratch (clean, merged)\r\n",
+    "  - wt-old-smoke   (clean, merged)\r\n",
+    "\u001b[33mProceed with deleting 3 stale worktrees? [y/N]: \u001b[0m"
+  ],
+  "plain_snapshot_lines": [
+    "Pre-flight worktree cleanup summary:",
+    "  - wt-m31-archive (clean, merged)",
+    "  - wt-m32-scratch (clean, merged)",
+    "  - wt-old-smoke   (clean, merged)",
+    "Proceed with deleting 3 stale worktrees? [y/N]: "
+  ],
+  "diff_delta_lines": [
+    "+ Proceed with deleting 3 stale worktrees? [y/N]: "
+  ],
+  "structured_events": [
+    {"type": "prompt_waiting", "prompt": "Proceed with deleting 3 stale worktrees? [y/N]:", "choices": ["y", "N"], "default": "N", "items_count": 3}
+  ]
+}
