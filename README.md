@@ -1,68 +1,106 @@
 # Witty Terminal Benchmarks
 
-Reproducible, cross-platform benchmark suite comparing **Witty** (`witty-terminal/witty`) against **Ghostty**, **Kitty**, and **Alacritty** on Linux (`ubuntu-26.04`) and macOS (`macos-15`).
+Reproducible, cross-platform pure-V (`.vsh` + `benchlib/`) benchmark suite comparing **Witty**
+(`witty-terminal/witty`) against **Ghostty**, **Kitty**, **Alacritty**, **WezTerm**, **Foot**
+(standalone `foot` AND daemonized `foot --server` / `footclient`), and **XTerm** on Linux
+(`ubuntu-26.04`), macOS (`macos-15`), and Windows (`windows-2022`).
 
-## Methodology
+## Methodology (Schema `4.0.0`)
 
-Every published result in this repository adheres to strict reproducibility rules:
+Every published result in this repository adheres to strict reproducibility and statistical rules:
 
-1. **Zero fabricated metrics:** Every number in `results/` and [`BENCHMARKS.md`](BENCHMARKS.md) comes from real executions on a recorded host or GitHub Actions CI runner. Missing terminals or display servers record `status: "skipped"` with an explicit `skip_reason`.
-2. **Per-OS separation:** Linux and macOS measurements are stored under `platforms.linux` and `platforms.macos` and are never averaged across operating systems. Linux CI measurements explicitly record Xvfb + Mesa `llvmpipe` software OpenGL caveats.
-3. **Raw distributions (Schema `3.0.0`):** Every latency and throughput measurement retains raw `samples_ms` alongside `n`, `min_ms`, `median_ms` (`p50_ms`), `p95_ms`, `max_ms`, `mean_ms`, and `stdev_ms`.
-4. **Equal work:** All four terminals (`witty`, `ghostty`, `kitty`, `alacritty`) are configured with an identical `120x40` terminal grid, disabled shell integration, disabled close-confirmation prompts, and identical deterministic payloads.
+1. **Zero fabricated metrics:** Every number in `results/` and [`BENCHMARKS.md`](BENCHMARKS.md)
+   comes from real executions on a recorded host or GitHub Actions CI runner. Missing terminals
+   or blocked/unsupported features emit explicit classifications (`SKIPPED`, `BLOCKED`,
+   `UNSUPPORTED`, `NOT_RUN`, `INVALID_MEASUREMENT`) instead of synthetic placeholders.
+2. **10-Value Classification Enum:** Every benchmark gate and comparison record carries an explicit
+   classification from:
+   `PASS`, `FAIL`, `REGRESSION`, `IMPROVEMENT`, `STATISTICALLY_EQUIVALENT`, `BLOCKED`, `SKIPPED`,
+   `UNSUPPORTED`, `NOT_RUN`, `INVALID_MEASUREMENT`.
+3. **Counterbalanced Experimental Rigor:** Trial blocks execute terminals in a deterministic
+   counterbalanced Latin-square order seeded by `order_seed`, recording `order_method`,
+   `order_seed`, and `trial_schedule` in `metadata.experimental_design` to eliminate order, cache,
+   and thermal drift bias.
+4. **Strict Architecture, Backend, Cold/Warm, and Per-OS Separation:**
+   - Linux, macOS, and Windows measurements live under `platforms.linux`, `platforms.macos`, and
+     `platforms.windows` and are never averaged across operating systems.
+   - Standalone terminals (`cold_standalone`, `warm_standalone`) are strictly separated from
+     server/client architectures (`server_cold_init`, `client_first_window`,
+     `client_subsequent_window`, `server_total_rss`, and `1/5/10/25` window scalability sweeps).
+   - Every terminal records explicit `display_backend` (`native_wayland`, `headless_wayland`,
+     `nested_wayland`, `xwayland`, `xvfb`, `native_x11`, `native_macos`, `native_windows`) and
+     `architecture_category` metadata.
+   - Cold runs use `posix_fadvise(..., POSIX_FADV_DONTNEED)` on Linux and record per-OS cache
+     semantics.
+5. **Throttled Environment Guards:** `environment.cgroup` records cgroup v1/v2 CPU quotas and
+   memory limits (`cgroup_throttled`). Throttled runs carry explicit caveats and are rejected
+   (`INVALID_MEASUREMENT`) when compared against unrestricted native baselines.
+6. **Full Statistical Distributions:** Every distribution retains raw `samples_ms` alongside `n`,
+   `min_ms`, `median_ms` (`p50_ms`), `p95_ms`, `p99_ms`, `max_ms`, `mean_ms`, `stdev_ms`, and
+   95% Student-t confidence intervals (`ci95_low_ms`, `ci95_high_ms`). Baseline comparisons use
+   Mann-Whitney U, Welch's t-test, and deterministic bootstrap confidence intervals.
 
 ## Measured Dimensions
 
-- **Cold and Warm Startup (`startup_cold`, `startup_warm`):**
-  Spawns each terminal via `-e /bin/sh -c ...` to record a `CLOCK_MONOTONIC` child ready-sentinel timestamp. On Linux cold runs, `posix_fadvise(..., POSIX_FADV_DONTNEED)` evicts the target binary and its resolved shared libraries from page cache before measurement. Warm runs execute after warmup with `>= 10` measured runs.
-- **Live-PTY VT Throughput (`vt_throughput`):**
-  Launches each terminal into a live PTY session, waits for an initial DSR (`\033[5n` -> `\033[0n`) readiness handshake, then streams deterministic PRNG payloads (with saved SHA-256 digests) followed by a trailing DSR `\033[5n` fence so process startup and teardown are strictly excluded from steady-state throughput:
-  - `dense_ascii`: 20 MiB printable ASCII lines (scroll-heavy)
-  - `sgr_color_flood`: 10 MiB 24-bit RGB and 256-color SGR escape-heavy output
-  - `unicode_grapheme`: 5 MiB CJK wide glyphs, combining marks, and ZWJ emoji clusters
-  - `alt_screen_tui`: 5 MiB alternate-screen cursor-jump and partial-line redraw loop
-- **Supplementary Internal Microbenchmarks (`witty-bench`):**
-  Runs Witty's internal `+terminal-stream`, `+terminal-parser`, `+codepoint-width`, and `+screen-clone` benchmarks against the same deterministic payloads.
-- **Process-Tree Memory Footprint (`memory`):**
-  - **Linux:** Walks `/proc/<pid>` descendants and sums `/proc/<pid>/smaps_rollup` (`Pss:` and `Rss:`, falling back to `/proc/<pid>/status` `VmRSS:`) at idle and after retaining 100,000 lines of scrollback.
-  - **macOS:** Uses unprivileged `ps -axo pid=,ppid=,rss=,comm=` summed across the descendant process tree at idle and post-100k scrollback.
-- **Artifact Sizes (`size`):**
-  Measures executable binary bytes, app bundle or install prefix bytes, and release tarball bytes.
+- **Cold and Warm Startup (`startup_cold`, `startup_warm`) & Server/Client (`server_client`):**
+  Spawns each terminal in interleaved counterbalanced trial blocks to record a monotonic child
+  ready-sentinel timestamp, plus dedicated `foot --server` / `footclient` lifecycle tracking.
+- **First Usable Frame (`first_frame`) and Frame Pacing (`frame_pacing`):**
+  Measures `--screenshot` PNG capture latency where supported (`witty` on Linux Xvfb/Wayland,
+  macOS offscreen Metal via `macos_hidden_window`, and Windows WGL). Reports `p50`/`p95`/`p99`
+  frame intervals and jank % when a native frame trace hook is present, or `UNSUPPORTED`/`BLOCKED`
+  when running under software GL or without compositor hooks.
+- **Live-PTY VT Throughput (`vt_throughput`) & Cold-Scrollback Compression (`witty-bench`):**
+  Streams deterministic PRNG payloads (`dense_ascii`, `sgr_color_flood`, `unicode_grapheme`,
+  `alt_screen_tui`) into a live PTY/ConPTY fenced by DSR (`\033[5n` -> `\033[0n`). Supports
+  `--max-scrollback` tiers (`0` hot-only vs `100000,1000000` cold tiers) in `vte_bench.vsh`.
+- **Idle CPU & Wakeups (`idle_power`):**
+  Measures steady-state idle CPU % and context-switch wakeups/sec over a quiet window.
+- **Scrollback Scaling (`scrollback_scaling`) & Memory Footprint (`memory`):**
+  Measures RSS/PSS and drain latency from `1,000` to `10,000,000` lines with explicit host RAM
+  and cgroup memory-limit safety checks (`BLOCKED` if unsafe) across Linux `smaps_rollup`, macOS
+  `ps`, and Windows `GetProcessMemoryInfo`.
+- **Deterministic AI-Agent Workloads (`agent_workloads.vsh` + `agent-workloads/`):**
+  Compares 9 observation modes (`A_screenshot` through `I_hybrid`) across 8 fixture workloads,
+  separating exact measured lexical text tokens from estimated vision tile token costs, and gating
+  live `witty --headless` / `--agent` / `session` runs until Wave-3 CLI flags land.
 
 ## Repository Layout
 
-- `bench.py`: Core statistics, `posix_fadvise` cache eviction, process-tree memory collectors, artifact sizing, and display detection.
-- `vte_bench.py`: Deterministic VT payload generator (SHA-256 verified) and `witty-bench` runner.
-- `terminal_bench.py`: Per-terminal CLI adapters (`witty`, `ghostty`, `kitty`, `alacritty`) and end-to-end suite runner.
-- `generate_report.py`: Merges per-OS JSON artifacts into Schema `3.0.0` `results/latest.json` and renders `BENCHMARKS.md`.
-- `tests/`: Python `unittest` suite covering payload determinism, statistics, Schema `3.0.0` validation, report invariants, and mock adapter execution.
-- `.github/workflows/ci.yml`: Unit tests, syntax checks, Schema `3.0.0` smoke checks, and Action SHA pinning verification.
-- `.github/workflows/benchmark.yml`: Multi-OS CI benchmark workflow targeting `ubuntu-26.04` and `macos-15` (accepting `witty_repo` and `witty_ref` inputs).
-- [`BENCHMARKS.md`](BENCHMARKS.md) & [`results/latest.json`](results/latest.json): Latest verified multi-OS measurements from GitHub Actions CI run [`51494123650`](https://github.com/witty-terminal/benchmarks/actions/runs/51494123650).
+- `bench.vsh`: CLI runner for single-target Schema `4.0.0` startup/RSS benchmarking.
+- `vte_bench.vsh`: Deterministic VT payload generator, scrollback writer, `witty-bench` runner.
+- `terminal_bench.vsh`: Counterbalanced multi-terminal suite runner (Linux, macOS, Windows).
+- `generate_report.vsh`: Schema `3.0.0`/`4.0.0` validator, baseline comparator, Markdown/CSV tool.
+- `agent_workloads.vsh`: Deterministic AI-agent observation mode evaluator (`A` through `I`).
+- `benchlib/`: Reusable pure-V library modules and `*_test.v` unit tests.
+- `agent-workloads/`: 8 deterministic fixture workloads and observation mode documentation.
+- `.github/workflows/ci.yml`: V typecheck, `v test benchlib`, report check, SHA/dash verification.
+- `.github/workflows/benchmark.yml`: Multi-OS CI workflow (`ubuntu-26.04`, `macos-15`, `windows-2022`).
 
 ## Usage
 
-Run the unit test suite locally:
+Run all V unit tests locally:
 
 ```bash
-python3 -m unittest discover -s tests -v
+v -stats test benchlib
 ```
 
-Probe terminal availability without executing benchmarks:
+Probe host environment, cgroups, and terminal availability without running terminals:
 
 ```bash
-python3 terminal_bench.py --probe-only --output /tmp/probe.json
+v run terminal_bench.vsh --probe-only --output /tmp/probe.json
 ```
 
-Run the benchmark suite on a host with a display server (or under `xvfb-run` on Linux):
+Evaluate deterministic AI-agent observation workloads:
 
 ```bash
-python3 terminal_bench.py --runs 10 --vt-runs 5 --output results/host.json --md-out BENCHMARKS.md
+v run agent_workloads.vsh --output /tmp/agent-workloads.json --markdown /tmp/agent-workloads.md
 ```
 
-Merge Linux and macOS CI artifacts into `results/latest.json` and `BENCHMARKS.md`:
+Merge Linux, macOS, and Windows CI artifacts into Schema `4.0.0` output:
 
 ```bash
-python3 generate_report.py --linux results/linux.json --macos results/macos.json \
-  --output results/latest.json --md-out BENCHMARKS.md --csv-out results/latest.csv
+v run generate_report.vsh --linux results/linux.json --macos results/macos.json \
+  --windows results/windows.json --output results/latest.json \
+  --md-out BENCHMARKS.md --csv-out results/latest.csv
 ```

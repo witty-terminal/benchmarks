@@ -1,0 +1,40 @@
+{
+  "id": "long_build_monitor",
+  "title": "Long Build Monitor",
+  "category": "build_stream",
+  "interactive": false,
+  "expected_signal": "ld.lld: error: undefined symbol: wgpuRenderPassEncoderDrawIndexed",
+  "raw_pty_chunks": [
+    "\u001b[2K\r[  1/40] compiling src/app/main.v",
+    "\u001b[2K\r[  2/40] compiling src/app/config.v",
+    "\u001b[2K\r[  3/40] compiling src/app/window.v",
+    "\u001b[2K\r[  4/40] compiling src/vte/parser.v",
+    "\u001b[2K\r[  5/40] compiling src/vte/screen.v",
+    "\u001b[2K\r[  6/40] compiling src/vte/scrollback.v",
+    "\u001b[2K\r[  7/40] compiling src/pty/posix_pty.v",
+    "\u001b[2K\r[  8/40] compiling src/renderer/atlas.v",
+    "\u001b[2K\r[  9/40] compiling src/renderer/glyph.v",
+    "\u001b[2K\r[ 10/40] compiling src/renderer/pipeline.v",
+    "\r\n\u001b[33mwarning: unused import `os.cmdline` in src/app/config.v:4\u001b[0m\r\n",
+    "\u001b[2K\r[ 20/40] linking objects...",
+    "\u001b[2K\r[ 30/40] linking wgpu backend...",
+    "\u001b[2K\r[ 40/40] final link step...\r\n",
+    "\u001b[31mld.lld: error: undefined symbol: wgpuRenderPassEncoderDrawIndexed\u001b[0m\r\n",
+    ">>> referenced by renderer_wgpu.c.v:219\r\n"
+  ],
+  "plain_snapshot_lines": [
+    "[ 40/40] final link step...",
+    "warning: unused import `os.cmdline` in src/app/config.v:4",
+    "ld.lld: error: undefined symbol: wgpuRenderPassEncoderDrawIndexed",
+    ">>> referenced by renderer_wgpu.c.v:219"
+  ],
+  "diff_delta_lines": [
+    "+ ld.lld: error: undefined symbol: wgpuRenderPassEncoderDrawIndexed",
+    "+ >>> referenced by renderer_wgpu.c.v:219"
+  ],
+  "structured_events": [
+    {"type": "progress", "step": 40, "total": 40, "phase": "link"},
+    {"type": "warning", "file": "src/app/config.v", "line": 4, "message": "unused import `os.cmdline`"},
+    {"type": "build_error", "tool": "ld.lld", "symbol": "wgpuRenderPassEncoderDrawIndexed", "ref": "renderer_wgpu.c.v:219"}
+  ]
+}

@@ -1,0 +1,80 @@
+module benchlib
+
+import json2
+import os
+
+fn repo_root_dir() string {
+	return os.dir(os.dir(@FILE))
+}
+
+fn test_agent_workloads_tokenizers_and_estimation_separation() {
+	sample := 'error: cannot assign `u32` to `u8` at line 142'
+	toks := count_measured_text_tokens(sample)
+	assert toks > 5
+	assert count_measured_text_tokens('') == 0
+
+	img_toks, tiles := estimate_vision_tile_tokens(960, 640)
+	assert tiles == 4
+	assert img_toks == 85 + 170 * 4
+}
+
+fn test_agent_workloads_fixtures_and_full_eval() {
+	fixtures_dir := os.join_path(repo_root_dir(), 'agent-workloads', 'fixtures')
+	fixtures := load_agent_fixtures(fixtures_dir) or {
+		assert false, err.msg()
+		return
+	}
+	assert fixtures.len == 8
+
+	// Absent witty binary -> NOT_RUN
+	absent_probe := probe_witty_agent_capabilities('/nonexistent/witty-binary')
+	assert (absent_probe['classification'] or { json2.Any('') }).str() == 'NOT_RUN'
+
+	// Mock witty binary without --headless/--agent/session -> UNSUPPORTED
+	tmp := os.join_path(os.temp_dir(), 'mock_witty_agent_${os.getpid()}')
+	os.mkdir_all(tmp) or { assert false }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	mock_witty := os.join_path(tmp, 'witty')
+	os.write_file(mock_witty, '#!/bin/sh\necho "witty 0.1.0 usage: witty [config]"\n') or {
+		assert false
+	}
+	os.chmod(mock_witty, 0o755) or { assert false }
+	unsupported_probe := probe_witty_agent_capabilities(mock_witty)
+	assert (unsupported_probe['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+
+	rep := evaluate_agent_workloads(AgentWorkloadConfig{
+		fixtures_dir: fixtures_dir
+		witty_bin:    mock_witty
+	}) or {
+		assert false, err.msg()
+		return
+	}
+	assert (rep['schema_version'] or { json2.Any('') }).str() == '4.0.0'
+	assert (rep['architecture_category'] or { json2.Any('') }).str() == 'ai_agent_workload'
+
+	wls := (rep['workloads'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert wls.len == 8
+
+	// Verify spinner noise collapse: raw PTY tokens > event structured tokens
+	spinner := (wls['progress_spinner'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	eff := (spinner['efficiency_ratios'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (eff['raw_pty_vs_event_token_ratio'] or { json2.Any(0.0) }).f64() > 1.0
+
+	// Interactive CLI wizard marks D_direct_shell as UNSUPPORTED
+	wiz := (wls['synthetic_cli_wizard'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	wiz_modes := (wiz['modes'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	wiz_d := (wiz_modes['D_direct_shell'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (wiz_d['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+
+	// Screenshot modes explicitly marked is_estimated: true
+	wiz_a := (wiz_modes['A_screenshot'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (wiz_a['is_estimated'] or { json2.Any(false) }).bool() == true
+
+	md := render_agent_workloads_markdown(rep)
+	assert md.contains('Observation Mode Totals')
+	assert md.contains('UNSUPPORTED')
+	assert !md.contains('\u2014')
+	assert !md.contains('\u2013')
+}

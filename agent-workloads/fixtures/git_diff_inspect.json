@@ -1,0 +1,42 @@
+{
+  "id": "git_diff_inspect",
+  "title": "Git Diff Inspect",
+  "category": "vcs",
+  "interactive": false,
+  "expected_signal": "src/pty/session.v @@ -88,6 +88,8 @@ added EPOLLHUP check",
+  "raw_pty_chunks": [
+    "\u001b[1mdiff --git a/src/pty/session.v b/src/pty/session.v\u001b[0m\r\n",
+    "index 4a19c20..7b88101 100644\r\n",
+    "--- a/src/pty/session.v\r\n",
+    "+++ b/src/pty/session.v\r\n",
+    "\u001b[36m@@ -88,6 +88,8 @@ fn (mut s PtySession) poll_fd(timeout_ms int) !int {\u001b[0m\r\n",
+    " \tmut pfd := C.pollfd{ fd: s.fd, events: i16(C.POLLIN) }\r\n",
+    " \trc := C.poll(&pfd, 1, timeout_ms)\r\n",
+    "\u001b[32m+\tif (pfd.revents & i16(C.POLLHUP)) != 0 {\u001b[0m\r\n",
+    "\u001b[32m+\t\ts.closed = true\u001b[0m\r\n",
+    "\u001b[32m+\t}\u001b[0m\r\n",
+    " \treturn rc\r\n"
+  ],
+  "plain_snapshot_lines": [
+    "diff --git a/src/pty/session.v b/src/pty/session.v",
+    "index 4a19c20..7b88101 100644",
+    "--- a/src/pty/session.v",
+    "+++ b/src/pty/session.v",
+    "@@ -88,6 +88,8 @@ fn (mut s PtySession) poll_fd(timeout_ms int) !int {",
+    " \tmut pfd := C.pollfd{ fd: s.fd, events: i16(C.POLLIN) }",
+    " \trc := C.poll(&pfd, 1, timeout_ms)",
+    "+\tif (pfd.revents & i16(C.POLLHUP)) != 0 {",
+    "+\t\ts.closed = true",
+    "+\t}",
+    " \treturn rc"
+  ],
+  "diff_delta_lines": [
+    "@@ src/pty/session.v:88",
+    "+ if (pfd.revents & i16(C.POLLHUP)) != 0 {",
+    "+   s.closed = true",
+    "+ }"
+  ],
+  "structured_events": [
+    {"type": "diff_hunk", "file": "src/pty/session.v", "old_start": 88, "new_start": 88, "added": ["if (pfd.revents & i16(C.POLLHUP)) != 0 {", "s.closed = true", "}"], "removed": []}
+  ]
+}
