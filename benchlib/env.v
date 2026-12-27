@@ -6,8 +6,14 @@ import os
 import runtime
 import time
 
-$if linux {
+$if !windows {
 	#include <fcntl.h>
+	#include <signal.h>
+	fn C.fcntl(fd int, cmd int, arg ...voidptr) int
+	fn C.kill(pid int, sig int) int
+}
+
+$if linux {
 	fn C.posix_fadvise(fd int, offset i64, len i64, advice int) int
 }
 
@@ -709,9 +715,141 @@ pub:
 	socket_name     string
 	xdg_runtime     string
 	env_overrides   map[string]string
+	root_pid        int
 	reason          string
 mut:
 	proc            &os.Process = unsafe { nil }
+}
+
+pub fn mark_extra_fds_cloexec() {
+	$if linux {
+		if entries := os.ls('/proc/self/fd') {
+			for name in entries {
+				if !is_all_digits(name) {
+					continue
+				}
+				fd := name.int()
+				if fd >= 3 {
+					flags := C.fcntl(fd, C.F_GETFD, unsafe { nil })
+					if flags >= 0 {
+						_ = C.fcntl(fd, C.F_SETFD, voidptr(uint(flags | C.FD_CLOEXEC)))
+					}
+				}
+			}
+			return
+		}
+	}
+	$if !windows {
+		for fd := 3; fd < 256; fd++ {
+			flags := C.fcntl(fd, C.F_GETFD, unsafe { nil })
+			if flags >= 0 {
+				_ = C.fcntl(fd, C.F_SETFD, voidptr(uint(flags | C.FD_CLOEXEC)))
+			}
+		}
+	}
+}
+
+pub fn collect_linux_descendants(root_pid int, proc_root string) []int {
+	mut out := []int{}
+	if root_pid <= 0 {
+		return out
+	}
+	pr := if proc_root == '' { '/proc' } else { proc_root }
+	entries := os.ls(pr) or { return out }
+	mut children := map[int][]int{}
+	for name in entries {
+		if !is_all_digits(name) {
+			continue
+		}
+		stat_text := os.read_file(os.join_path(pr, name, 'stat')) or { continue }
+		lparen := stat_text.index('(') or { continue }
+		rparen := stat_text.last_index(')') or { continue }
+		if rparen <= lparen {
+			continue
+		}
+		pid := stat_text[..lparen].trim_space().int()
+		rest := stat_text[rparen + 1..].trim_space().fields()
+		if rest.len < 2 || !is_all_digits(rest[1]) {
+			continue
+		}
+		ppid := rest[1].int()
+		mut kids := children[ppid] or { []int{} }
+		kids << pid
+		children[ppid] = kids
+	}
+	mut queue := [root_pid]
+	mut seen := map[int]bool{}
+	seen[root_pid] = true
+	for queue.len > 0 {
+		cur := queue[0]
+		queue.delete(0)
+		for k in (children[cur] or { []int{} }) {
+			if !seen[k] {
+				seen[k] = true
+				out << k
+				queue << k
+			}
+		}
+	}
+	return out
+}
+
+pub fn terminate_process_group(mut p os.Process) {
+	pid := p.pid
+	descendants := collect_linux_descendants(pid, '/proc')
+	$if !windows {
+		if pid > 0 {
+			_ = C.kill(-pid, C.SIGTERM)
+		}
+	}
+	if p.is_alive() {
+		p.signal_term()
+		sw := time.new_stopwatch()
+		for p.is_alive() && sw.elapsed().seconds() < 2.0 {
+			time.sleep(20 * time.millisecond)
+		}
+	}
+	if p.is_alive() {
+		p.signal_pgkill()
+		if p.is_alive() {
+			p.signal_kill()
+		}
+	} else {
+		p.signal_pgkill()
+	}
+	p.wait()
+	p.close()
+	$if !windows {
+		for dpid in descendants {
+			if os.exists('/proc/${dpid}') {
+				_ = C.kill(dpid, C.SIGKILL)
+			}
+		}
+	}
+}
+
+pub fn build_display_isolation_env(wl_active bool, wl_overrides map[string]string, xvnc_active bool, xvnc_display string) ([]string, map[string]string) {
+	mut unset_keys := []string{}
+	mut set_kv := map[string]string{}
+	if wl_active && !xvnc_active {
+		for k, v in wl_overrides {
+			set_kv[k] = v
+		}
+		unset_keys = ['DISPLAY', 'XAUTHORITY', 'XVNC_SERVER', 'XVFB_SERVER']
+	} else if xvnc_active && !wl_active {
+		set_kv['DISPLAY'] = xvnc_display
+		set_kv['XVNC_SERVER'] = '1'
+		set_kv['XDG_SESSION_TYPE'] = 'xvnc'
+		unset_keys = ['WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'WESTON_BACKEND', 'WLR_BACKENDS']
+	} else if wl_active && xvnc_active {
+		for k, v in wl_overrides {
+			set_kv[k] = v
+		}
+		set_kv['DISPLAY'] = xvnc_display
+		set_kv['XVNC_SERVER'] = '1'
+		unset_keys = ['WAYLAND_SOCKET']
+	}
+	return unset_keys, set_kv
 }
 
 fn find_wayland_socket(runtime_dir string) ?string {
@@ -769,10 +907,12 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 
 	mut env := os.environ()
 	env.delete('WAYLAND_DISPLAY')
+	env.delete('WAYLAND_SOCKET')
 	env.delete('DISPLAY')
 	env['XDG_RUNTIME_DIR'] = runtime_dir
 
 	mut p := os.new_process(comp_bin)
+	p.use_pgroup = true
 	mut env_overrides := map[string]string{}
 	env_overrides['XDG_RUNTIME_DIR'] = runtime_dir
 	expected_sock := 'witty-bench-wayland-0'
@@ -781,7 +921,8 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 		env['WESTON_BACKEND'] = 'headless'
 		env_overrides['WESTON_BACKEND'] = 'headless'
 	} else {
-		p.set_args(['--', 'sh', '-c', 'sleep 3600'])
+		sleep_bin := os.find_abs_path_of_executable('sleep') or { 'sleep' }
+		p.set_args(['--', sleep_bin, '600'])
 		env['WLR_BACKENDS'] = 'headless'
 		env['WLR_LIBINPUT_NO_DEVICES'] = '1'
 		env['LIBSEAT_BACKEND'] = 'noop'
@@ -790,6 +931,7 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 	}
 	p.set_environment(env)
 	p.set_redirect_stdio()
+	mark_extra_fds_cloexec()
 	p.run()
 
 	mut sock_name := ''
@@ -808,11 +950,7 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 	}
 	if sock_name == '' || !p.is_alive() {
 		err_out := p.stderr_slurp()
-		if p.is_alive() {
-			p.signal_kill()
-		}
-		p.wait()
-		p.close()
+		terminate_process_group(mut p)
 		return HeadlessWaylandSession{
 			status:          'unsupported'
 			classification:  Classification.unsupported.code()
@@ -831,24 +969,14 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 		socket_name:     sock_name
 		xdg_runtime:     runtime_dir
 		env_overrides:   env_overrides
+		root_pid:        p.pid
 		proc:            p
 	}
 }
 
 pub fn (mut s HeadlessWaylandSession) stop() {
 	if s.proc != unsafe { nil } {
-		if s.proc.is_alive() {
-			s.proc.signal_term()
-			sw := time.new_stopwatch()
-			for s.proc.is_alive() && sw.elapsed().seconds() < 2.0 {
-				time.sleep(20 * time.millisecond)
-			}
-			if s.proc.is_alive() {
-				s.proc.signal_kill()
-			}
-			s.proc.wait()
-		}
-		s.proc.close()
+		terminate_process_group(mut s.proc)
 		s.proc = unsafe { nil }
 	}
 }
@@ -860,6 +988,7 @@ pub:
 	backend        string
 	server_bin     string
 	display_name   string
+	root_pid       int
 	reason         string
 mut:
 	proc           &os.Process = unsafe { nil }
@@ -920,9 +1049,11 @@ pub fn start_xvnc_session(requested string) XvncSession {
 	sock_path := '/tmp/.X11-unix/X${disp_num}'
 
 	mut p := os.new_process(xvnc_bin)
+	p.use_pgroup = true
 	p.set_args([disp_name, '-geometry', '1920x1080', '-depth', '24', '-SecurityTypes', 'None',
 		'-nolisten', 'tcp'])
 	p.set_redirect_stdio()
+	mark_extra_fds_cloexec()
 	p.run()
 
 	sw := time.new_stopwatch()
@@ -931,11 +1062,7 @@ pub fn start_xvnc_session(requested string) XvncSession {
 	}
 	if !os.exists(sock_path) || !p.is_alive() {
 		err_out := p.stderr_slurp()
-		if p.is_alive() {
-			p.signal_kill()
-		}
-		p.wait()
-		p.close()
+		terminate_process_group(mut p)
 		return XvncSession{
 			status:         'unsupported'
 			classification: Classification.unsupported.code()
@@ -950,6 +1077,7 @@ pub fn start_xvnc_session(requested string) XvncSession {
 		backend:        'xvnc'
 		server_bin:     xvnc_bin
 		display_name:   disp_name
+		root_pid:       p.pid
 		proc:           p
 	}
 }
@@ -960,18 +1088,7 @@ fn disp_path(p string) string {
 
 pub fn (mut s XvncSession) stop() {
 	if s.proc != unsafe { nil } {
-		if s.proc.is_alive() {
-			s.proc.signal_term()
-			sw := time.new_stopwatch()
-			for s.proc.is_alive() && sw.elapsed().seconds() < 2.0 {
-				time.sleep(20 * time.millisecond)
-			}
-			if s.proc.is_alive() {
-				s.proc.signal_kill()
-			}
-			s.proc.wait()
-		}
-		s.proc.close()
+		terminate_process_group(mut s.proc)
 		s.proc = unsafe { nil }
 	}
 }

@@ -289,8 +289,65 @@ fn test_headless_wayland_cage_selection_and_xvnc_detection() {
 				assert sess.xdg_runtime.starts_with(cage_dir)
 				assert os.exists(os.join_path(sess.xdg_runtime, sess.socket_name))
 				assert os.getenv_opt('WAYLAND_DISPLAY') == orig_wl
+				cage_pid := sess.root_pid
+				assert cage_pid > 0
+				desc := collect_linux_descendants(cage_pid, '/proc')
 				sess.stop()
+				// Process group + child sleep process must be completely gone (zero orphan leaks)
+				assert !os.exists('/proc/${cage_pid}')
+				for dpid in desc {
+					assert !os.exists('/proc/${dpid}')
+				}
 			}
 		}
 	}
+}
+
+fn test_display_isolation_env_helpers() {
+	// Case 1: --x11-backend=xvnc without Wayland must unset WAYLAND_DISPLAY/WLR_BACKENDS so detect_display picks xvnc
+	u_xvnc, s_xvnc := build_display_isolation_env(false, map[string]string{}, true, ':95')
+	assert 'WAYLAND_DISPLAY' in u_xvnc
+	assert 'WAYLAND_SOCKET' in u_xvnc
+	assert 'WESTON_BACKEND' in u_xvnc
+	assert 'WLR_BACKENDS' in u_xvnc
+	assert (s_xvnc['DISPLAY'] or { '' }) == ':95'
+	assert (s_xvnc['XVNC_SERVER'] or { '' }) == '1'
+
+	mut sim_xvnc := {
+		'WAYLAND_DISPLAY': 'wayland-1'
+		'DISPLAY':         ':1'
+	}
+	for k in u_xvnc {
+		sim_xvnc.delete(k)
+	}
+	for k, v in s_xvnc {
+		sim_xvnc[k] = v
+	}
+	disp_xvnc := detect_display(platform_name: 'linux', env: sim_xvnc)
+	assert (disp_xvnc['display_backend'] or { json2.Any('') }).str() == 'xvnc'
+
+	// Case 2: --wayland-backend without X11 must unset DISPLAY/XAUTHORITY so X11 doesn't leak onto live desktop
+	u_wl, s_wl := build_display_isolation_env(true, {
+		'WAYLAND_DISPLAY': 'wayland-0'
+		'WLR_BACKENDS':    'headless'
+	}, false, '')
+	assert 'DISPLAY' in u_wl
+	assert 'XAUTHORITY' in u_wl
+	assert 'XVNC_SERVER' in u_wl
+	assert (s_wl['WAYLAND_DISPLAY'] or { '' }) == 'wayland-0'
+
+	mut sim_wl := {
+		'WAYLAND_DISPLAY': 'wayland-1'
+		'DISPLAY':         ':1'
+		'XAUTHORITY':      '/home/user/.Xauthority'
+	}
+	for k in u_wl {
+		sim_wl.delete(k)
+	}
+	for k, v in s_wl {
+		sim_wl[k] = v
+	}
+	disp_wl := detect_display(platform_name: 'linux', env: sim_wl)
+	assert (disp_wl['display_backend'] or { json2.Any('') }).str() == 'headless_wayland'
+	assert disp_wl['display'] or { json2.Any('x') } is json2.Null
 }

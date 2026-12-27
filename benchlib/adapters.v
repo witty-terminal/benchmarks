@@ -864,7 +864,7 @@ pub fn measure_terminal_size(adapter &TerminalAdapter) !map[string]json2.Any {
 	return out
 }
 
-fn prepare_clock_helper(work_dir string, driver_cmd []string) []string {
+fn prepare_clock_helper(work_dir string) []string {
 	is_win := host_platform_key() == 'windows'
 	bin_file := os.join_path(work_dir, if is_win { 'clock_ns.exe' } else { 'clock_ns' })
 	if os.is_file(bin_file) {
@@ -880,7 +880,7 @@ fn prepare_clock_helper(work_dir string, driver_cmd []string) []string {
 			}
 		}
 	}
-	mut cmd := driver_cmd.clone()
+	mut cmd := prepare_self_driver_cmd(work_dir)
 	cmd << '--internal-clock-ns'
 	return cmd
 }
@@ -902,9 +902,22 @@ pub fn prepare_self_driver_cmd(work_dir string) []string {
 			if os.is_file(out_bin) {
 				return [out_bin]
 			}
-			rc, _ := run_cmd_capture([v_bin, '-path', '${repo_root}|@vlib|@vmodules', '-o', out_bin, tb_vsh])
-			if rc == 0 && os.is_file(out_bin) {
-				return [out_bin]
+			// Copy .vsh -> .v (without shebang) so `v -o` compiles the binary without auto-executing it.
+			if raw_src := os.read_file(tb_vsh) {
+				src_lines := raw_src.split_into_lines()
+				clean_src := if src_lines.len > 0 && src_lines[0].starts_with('#!') {
+					src_lines[1..].join('\n') + '\n'
+				} else {
+					raw_src
+				}
+				tb_v := os.join_path(work_dir, 'terminal_bench_driver.v')
+				os.write_file(tb_v, clean_src) or {}
+				if os.is_file(tb_v) {
+					rc, _ := run_cmd_capture([v_bin, '-path', '${repo_root}|@vlib|@vmodules', '-o', out_bin, tb_v])
+					if rc == 0 && os.is_file(out_bin) {
+						return [out_bin]
+					}
+				}
 			}
 			return [v_bin, 'run', tb_vsh]
 		}
@@ -973,8 +986,7 @@ fn run_startup_once(adapter &TerminalAdapter, config_path string, clock_cmd []st
 
 pub fn measure_terminal_startup(adapter &TerminalAdapter, config_path string, work_dir string, cold_runs int, warmup_runs int, warm_runs int, timeout_sec f64) !map[string]json2.Any {
 	bin_path := adapter.binary_path or { return error('${adapter.terminal_id} binary missing') }
-	driver_cmd := prepare_self_driver_cmd(work_dir)
-	clock_cmd := prepare_clock_helper(work_dir, driver_cmd)
+	clock_cmd := prepare_clock_helper(work_dir)
 	target_paths := resolve_binary_and_libs(bin_path)
 	mut cache_eviction := json2.Any(json2.Null{})
 
@@ -1029,8 +1041,7 @@ struct StartupFailure {
 }
 
 pub fn measure_interleaved_startup(adapters map[string]TerminalAdapter, configs map[string]string, work_dir string, plat_key string, cold_runs int, warmup_runs int, warm_runs int, order_seed u32, timeout_sec f64) (map[string]map[string]json2.Any, []ScheduleBlock) {
-	driver_cmd := prepare_self_driver_cmd(work_dir)
-	clock_cmd := prepare_clock_helper(work_dir, driver_cmd)
+	clock_cmd := prepare_clock_helper(work_dir)
 
 	mut active_ids := []string{}
 	mut target_paths_map := map[string][]string{}
@@ -1573,8 +1584,7 @@ pub fn measure_terminal_first_frame(adapter &TerminalAdapter, config_path string
 		return out
 	}
 
-	driver_cmd := prepare_self_driver_cmd(work_dir)
-	clock_cmd := prepare_clock_helper(work_dir, driver_cmd)
+	clock_cmd := prepare_clock_helper(work_dir)
 	prev_settle := os.getenv_opt('SCREENSHOT_SETTLE_SECONDS')
 	os.setenv('SCREENSHOT_SETTLE_SECONDS', '0', true)
 	defer {
@@ -1921,8 +1931,7 @@ pub fn measure_foot_server_client(foot_bin string, footclient_bin string, config
 	daemon_idle := sample_process_tree(srv.pid, '', '/proc')
 	daemon_idle_rss := (daemon_idle['total_rss_kb'] or { json2.Any(0) }).i64()
 
-	driver_cmd := prepare_self_driver_cmd(work_dir)
-	clock_cmd := prepare_clock_helper(work_dir, driver_cmd)
+	clock_cmd := prepare_clock_helper(work_dir)
 
 	first_ms := measure_footclient_once(footclient_bin, sock_path, clock_cmd, os.join_path(work_dir,
 		'fc-first.txt'), timeout_sec) or {
@@ -1967,6 +1976,7 @@ pub fn measure_foot_server_client(foot_bin string, footclient_bin string, config
 		mut clients := []&os.Process{cap: n_win}
 		mut spawn_lat := []f64{}
 		mut spawn_err := ?string(none)
+		driver_cmd := prepare_self_driver_cmd(work_dir)
 		for wi in 0 .. n_win {
 			win_dir := os.join_path(sweep_dir, 'w${wi}')
 			os.mkdir_all(win_dir) or {}
@@ -2087,6 +2097,282 @@ pub fn measure_foot_server_client(foot_bin string, footclient_bin string, config
 	out['classification'] = json2.Any(Classification.pass.code())
 	out['server_binary'] = json2.Any(foot_bin)
 	out['client_binary'] = json2.Any(footclient_bin)
+	out['server_cold_init'] = summarize_ms([srv_init_ms]).to_any()
+	out['client_first_window'] = summarize_ms([first_ms]).to_any()
+	out['client_subsequent_window'] = summarize_ms(sub_ms).to_any()
+	out['server_total_rss'] = json2.Any(rep_total_rss)
+	out['window_scalability_sweep'] = json2.Any(sweep)
+	return out
+}
+
+fn run_cmd_wait_exit(argv []string) int {
+	if argv.len == 0 {
+		return 1
+	}
+	exe := os.find_abs_path_of_executable(argv[0]) or { return 127 }
+	mut p := os.new_process(exe)
+	if argv.len > 1 {
+		p.set_args(argv[1..])
+	}
+	mark_extra_fds_cloexec()
+	p.run()
+	p.wait()
+	rc := p.code
+	p.close()
+	return rc
+}
+
+fn measure_tmux_window_once(tmux_bin string, sock string, clock_cmd []string, sentinel string, timeout_sec f64) !f64 {
+	if os.exists(sentinel) {
+		os.rm(sentinel) or {}
+	}
+	mut child_parts := []string{cap: clock_cmd.len + 1}
+	for c in clock_cmd {
+		child_parts << shell_quote_arg(c)
+	}
+	child_parts << shell_quote_arg(sentinel)
+	pane_cmd := child_parts.join(' ')
+
+	t0_ns := monotonic_now_ns()
+	rc := run_cmd_wait_exit([tmux_bin, '-L', sock, 'new-window', '-t', 'keepalive',
+		pane_cmd])
+	if rc != 0 {
+		return error('tmux new-window exited ${rc}')
+	}
+	sw := time.new_stopwatch()
+	for !os.is_file(sentinel) && sw.elapsed().seconds() < timeout_sec {
+		time.sleep(2 * time.millisecond)
+	}
+	if !os.is_file(sentinel) {
+		return error('tmux window sentinel timed out after ${timeout_sec}s')
+	}
+	txt := (os.read_file(sentinel) or { '' }).trim_space()
+	if is_all_digits(txt) {
+		t_ns := txt.i64()
+		if t_ns >= t0_ns {
+			return f64(t_ns - t0_ns) / 1e6
+		}
+	}
+	return sw.elapsed().seconds() * 1000.0
+}
+
+fn stop_tmux_server_clean(tmux_bin string, sock string, srv_pid int) {
+	desc := if srv_pid > 0 { collect_linux_descendants(srv_pid, '/proc') } else { []int{} }
+	_ = run_cmd_wait_exit([tmux_bin, '-L', sock, 'kill-server'])
+	if srv_pid > 0 {
+		sw := time.new_stopwatch()
+		for os.exists('/proc/${srv_pid}') && sw.elapsed().seconds() < 1.0 {
+			time.sleep(15 * time.millisecond)
+		}
+		$if !windows {
+			if os.exists('/proc/${srv_pid}') {
+				_ = C.kill(srv_pid, C.SIGKILL)
+			}
+			for dpid in desc {
+				if os.exists('/proc/${dpid}') {
+					_ = C.kill(dpid, C.SIGKILL)
+				}
+			}
+		}
+		sw2 := time.new_stopwatch()
+		for os.exists('/proc/${srv_pid}') && sw2.elapsed().seconds() < 0.3 {
+			time.sleep(10 * time.millisecond)
+		}
+	}
+}
+
+pub fn measure_tmux_server_client(tmux_bin string, config_path string, work_dir string, env_info map[string]json2.Any, sweep_counts []int, sub_runs int, timeout_sec f64) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	if tmux_bin == '' || !os.is_file(tmux_bin) {
+		out['status'] = json2.Any('skipped')
+		out['classification'] = json2.Any(Classification.skipped.code())
+		out['skip_reason'] = json2.Any('tmux binary missing for server/client benchmark')
+		return out
+	}
+	if host_platform_key() == 'windows' {
+		out['status'] = json2.Any('unsupported')
+		out['classification'] = json2.Any(Classification.unsupported.code())
+		out['skip_reason'] = json2.Any('tmux requires a POSIX PTY environment')
+		return out
+	}
+
+	sock := 'witty-bench-tmux-${os.getpid()}-${monotonic_now_ns()}'
+	sleep_bin := os.find_abs_path_of_executable('sleep') or { 'sleep' }
+	mut srv_pid := 0
+	defer {
+		stop_tmux_server_clean(tmux_bin, sock, srv_pid)
+	}
+
+	target_paths := resolve_binary_and_libs(tmux_bin)
+	if target_paths.len > 0 {
+		_ = drop_file_page_cache(target_paths)
+	}
+	t_srv0 := monotonic_now_ns()
+	rc_srv := run_cmd_wait_exit([tmux_bin, '-f', config_path, '-L', sock, 'new-session',
+		'-d', '-s', 'keepalive', '-x', '120', '-y', '40', '${shell_quote_arg(sleep_bin)} 600'])
+	if rc_srv != 0 {
+		out['status'] = json2.Any('failed')
+		out['classification'] = json2.Any(Classification.fail.code())
+		out['skip_reason'] = json2.Any('tmux start-server exited ${rc_srv}')
+		return out
+	}
+	srv_init_ms := round3(f64(monotonic_now_ns() - t_srv0) / 1e6)
+
+	rc_pid, pid_out := run_cmd_capture([tmux_bin, '-L', sock, 'display-message', '-p', '#{pid}'])
+	srv_pid = if rc_pid == 0 && is_all_digits(pid_out.trim_space()) {
+		pid_out.trim_space().int()
+	} else {
+		0
+	}
+	if srv_pid <= 0 {
+		out['status'] = json2.Any('failed')
+		out['classification'] = json2.Any(Classification.fail.code())
+		out['skip_reason'] = json2.Any('unable to query tmux server PID via display-message')
+		return out
+	}
+
+	time.sleep(200 * time.millisecond)
+	daemon_idle_snap := sample_process_tree(srv_pid, '', '/proc')
+	daemon_idle_rss := (daemon_idle_snap['total_rss_kb'] or { json2.Any(0) }).i64()
+
+	clock_cmd := prepare_clock_helper(work_dir)
+
+	first_ms := measure_tmux_window_once(tmux_bin, sock, clock_cmd, os.join_path(work_dir,
+		'tmux-win-first.txt'), timeout_sec) or {
+		out['status'] = json2.Any('failed')
+		out['classification'] = json2.Any(Classification.fail.code())
+		out['skip_reason'] = json2.Any(err.msg())
+		return out
+	}
+
+	mut sub_ms := []f64{}
+	for i in 0 .. math.max(1, sub_runs) {
+		ms := measure_tmux_window_once(tmux_bin, sock, clock_cmd, os.join_path(work_dir,
+			'tmux-win-sub-${i}.txt'), timeout_sec) or {
+			out['status'] = json2.Any('failed')
+			out['classification'] = json2.Any(Classification.fail.code())
+			out['skip_reason'] = json2.Any(err.msg())
+			return out
+		}
+		sub_ms << ms
+	}
+
+	mut sweep := map[string]json2.Any{}
+	mut rep_total_rss := map[string]json2.Any{}
+	for n_win in sweep_counts {
+		wkey := '${n_win}'
+		safe_ok, safe_rsn := check_window_sweep_safety(n_win, env_info)
+		if !safe_ok {
+			mut sw_entry := map[string]json2.Any{}
+			sw_entry['window_count'] = json2.Any(n_win)
+			sw_entry['status'] = json2.Any('blocked')
+			sw_entry['classification'] = json2.Any(Classification.blocked.code())
+			sw_entry['skip_reason'] = json2.Any(safe_rsn or { 'window sweep unsafe' })
+			sweep[wkey] = json2.Any(sw_entry)
+			continue
+		}
+
+		sw_sock := 'witty-bench-tmux-sw-${os.getpid()}-${n_win}'
+		_ = run_cmd_wait_exit([tmux_bin, '-f', config_path, '-L', sw_sock, 'new-session', '-d',
+			'-s', 'sw', '-x', '120', '-y', '40', '${shell_quote_arg(sleep_bin)} 600'])
+		rc_swp, swp_out := run_cmd_capture([tmux_bin, '-L', sw_sock, 'display-message', '-p', '#{pid}'])
+		sw_pid := if rc_swp == 0 && is_all_digits(swp_out.trim_space()) {
+			swp_out.trim_space().int()
+		} else {
+			0
+		}
+		mut spawn_lat := []f64{}
+		mut spawn_err := ?string(none)
+		for wi in 1 .. n_win {
+			t_w0 := monotonic_now_ns()
+			rc_w := run_cmd_wait_exit([tmux_bin, '-L', sw_sock, 'new-window', '-t', 'sw',
+				'${shell_quote_arg(sleep_bin)} 600'])
+			if rc_w != 0 {
+				spawn_err = 'tmux window ${wi} exited ${rc_w}'
+				break
+			}
+			spawn_lat << round3(f64(monotonic_now_ns() - t_w0) / 1e6)
+		}
+		time.sleep(250 * time.millisecond)
+		tree_snap := if sw_pid > 0 {
+			sample_process_tree(sw_pid, '', '/proc')
+		} else {
+			map[string]json2.Any{}
+		}
+		stop_tmux_server_clean(tmux_bin, sw_sock, sw_pid)
+
+		if se := spawn_err {
+			mut sw_entry := map[string]json2.Any{}
+			sw_entry['window_count'] = json2.Any(n_win)
+			sw_entry['status'] = json2.Any('failed')
+			sw_entry['classification'] = json2.Any(Classification.fail.code())
+			sw_entry['skip_reason'] = json2.Any(se)
+			sweep[wkey] = json2.Any(sw_entry)
+			continue
+		}
+
+		// Sum daemon vs pane child processes inside sampled tmux server tree
+		mut d_rss_kb := i64(0)
+		mut d_pss_kb := i64(0)
+		mut c_rss_kb := i64(0)
+		mut c_pss_kb := i64(0)
+		mut has_pss := true
+		for p_any in (tree_snap['processes'] or { json2.Any([]json2.Any{}) }).as_array() {
+			pm := p_any.as_map()
+			pid_v := (pm['pid'] or { json2.Any(0) }).int()
+			r_kb := (pm['rss_kb'] or { json2.Any(0) }).i64()
+			p_any_v := pm['pss_kb'] or { json2.Any(json2.Null{}) }
+			if pid_v == sw_pid {
+				d_rss_kb += r_kb
+				if p_any_v is json2.Null {
+					has_pss = false
+				} else {
+					d_pss_kb += p_any_v.i64()
+				}
+			} else {
+				c_rss_kb += r_kb
+				if p_any_v is json2.Null {
+					has_pss = false
+				} else {
+					c_pss_kb += p_any_v.i64()
+				}
+			}
+		}
+		tot_rss := d_rss_kb + c_rss_kb
+		marg_rss := f64(tot_rss - daemon_idle_rss) / f64(n_win)
+		mut rss_breakdown := map[string]json2.Any{}
+		rss_breakdown['daemon_rss_kb'] = json2.Any(d_rss_kb)
+		rss_breakdown['daemon_rss_mib'] = json2.Any(round3(f64(d_rss_kb) / 1024.0))
+		rss_breakdown['daemon_pss_kb'] = if has_pss { json2.Any(d_pss_kb) } else { json2.Any(json2.Null{}) }
+		rss_breakdown['daemon_pss_mib'] = if has_pss { json2.Any(round3(f64(d_pss_kb) / 1024.0)) } else { json2.Any(json2.Null{}) }
+		rss_breakdown['clients_rss_kb'] = json2.Any(c_rss_kb)
+		rss_breakdown['clients_rss_mib'] = json2.Any(round3(f64(c_rss_kb) / 1024.0))
+		rss_breakdown['clients_pss_kb'] = if has_pss { json2.Any(c_pss_kb) } else { json2.Any(json2.Null{}) }
+		rss_breakdown['clients_pss_mib'] = if has_pss { json2.Any(round3(f64(c_pss_kb) / 1024.0)) } else { json2.Any(json2.Null{}) }
+		rss_breakdown['total_rss_kb'] = json2.Any(tot_rss)
+		rss_breakdown['total_rss_mib'] = json2.Any(round3(f64(tot_rss) / 1024.0))
+		rss_breakdown['total_pss_kb'] = if has_pss { json2.Any(d_pss_kb + c_pss_kb) } else { json2.Any(json2.Null{}) }
+		rss_breakdown['total_pss_mib'] = if has_pss { json2.Any(round3(f64(d_pss_kb + c_pss_kb) / 1024.0)) } else { json2.Any(json2.Null{}) }
+		rss_breakdown['amortized_marginal_rss_kb'] = json2.Any(round3(marg_rss))
+		rss_breakdown['amortized_marginal_rss_mib'] = json2.Any(round3(marg_rss / 1024.0))
+
+		if rep_total_rss.len == 0 || n_win == 1 {
+			rep_total_rss = rss_breakdown.clone()
+		}
+		mut sw_entry := map[string]json2.Any{}
+		sw_entry['window_count'] = json2.Any(n_win)
+		sw_entry['status'] = json2.Any('ok')
+		sw_entry['classification'] = json2.Any(Classification.pass.code())
+		sw_entry['server_total_rss'] = json2.Any(rss_breakdown)
+		sw_entry['spawn_latency'] = summarize_ms(spawn_lat).to_any()
+		sweep[wkey] = json2.Any(sw_entry)
+	}
+
+	out['status'] = json2.Any('ok')
+	out['classification'] = json2.Any(Classification.pass.code())
+	out['server_binary'] = json2.Any(tmux_bin)
+	out['client_binary'] = json2.Any(tmux_bin)
+	out['server_pid'] = json2.Any(srv_pid)
 	out['server_cold_init'] = summarize_ms([srv_init_ms]).to_any()
 	out['client_first_window'] = summarize_ms([first_ms]).to_any()
 	out['client_subsequent_window'] = summarize_ms(sub_ms).to_any()
@@ -2216,55 +2502,45 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		status:         'not_run'
 		classification: Classification.not_run.code()
 	}
-	mut saved_wl_env := map[string]?string{}
 	if !cfg.probe_only && cfg.wayland_backend !in ['', 'none'] {
 		wl_session = start_headless_wayland_session(work_dir, cfg.wayland_backend)
-		if wl_session.status == 'ok' {
-			for k, v in wl_session.env_overrides {
-				saved_wl_env[k] = os.getenv_opt(k)
-				os.setenv(k, v, true)
-			}
-		}
-	}
-	defer {
-		if wl_session.status == 'ok' {
-			wl_session.stop()
-			for k, old_v in saved_wl_env {
-				if ov := old_v {
-					os.setenv(k, ov, true)
-				} else {
-					os.unsetenv(k)
-				}
-			}
-		}
 	}
 
 	mut xvnc_session := XvncSession{
 		status:         'not_run'
 		classification: Classification.not_run.code()
 	}
-	mut saved_xvnc_env := map[string]?string{}
 	if !cfg.probe_only && cfg.x11_backend !in ['', 'none'] {
 		xvnc_session = start_xvnc_session(cfg.x11_backend)
-		if xvnc_session.status == 'ok' {
-			for k, v in {
-				'DISPLAY':     xvnc_session.display_name
-				'XVNC_SERVER': '1'
-			} {
-				saved_xvnc_env[k] = os.getenv_opt(k)
-				os.setenv(k, v, true)
-			}
+	}
+
+	wl_active := wl_session.status == 'ok'
+	xvnc_active := xvnc_session.status == 'ok'
+	unset_disp_keys, set_disp_kv := build_display_isolation_env(wl_active, wl_session.env_overrides,
+		xvnc_active, xvnc_session.display_name)
+	mut saved_disp_env := map[string]?string{}
+	for k in unset_disp_keys {
+		saved_disp_env[k] = os.getenv_opt(k)
+		os.unsetenv(k)
+	}
+	for k, v in set_disp_kv {
+		if k !in saved_disp_env {
+			saved_disp_env[k] = os.getenv_opt(k)
 		}
+		os.setenv(k, v, true)
 	}
 	defer {
+		if wl_session.status == 'ok' {
+			wl_session.stop()
+		}
 		if xvnc_session.status == 'ok' {
 			xvnc_session.stop()
-			for k, old_v in saved_xvnc_env {
-				if ov := old_v {
-					os.setenv(k, ov, true)
-				} else {
-					os.unsetenv(k)
-				}
+		}
+		for k, old_v in saved_disp_env {
+			if ov := old_v {
+				os.setenv(k, ov, true)
+			} else {
+				os.unsetenv(k)
 			}
 		}
 	}
@@ -2366,7 +2642,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			} else {
 				Classification.skipped.code()
 			}
-			arch_mode := if tid == 'footclient' { 'server_client' } else { 'standalone' }
+			arch_mode := if tid in ['footclient', 'tmux'] { 'server_client' } else { 'standalone' }
 			arch_cat := resolve_architecture_category(tid, plat_key, display)
 			mut entry := map[string]json2.Any{}
 			entry['id'] = json2.Any(tid)
@@ -2410,7 +2686,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			compat_ok, compat_st, compat_cls, compat_rsn := check_display_compatibility(tid, plat_key,
 				display)
 			if !compat_ok {
-				arch_mode := if tid == 'footclient' { 'server_client' } else { 'standalone' }
+				arch_mode := if tid in ['footclient', 'tmux'] { 'server_client' } else { 'standalone' }
 				arch_cat := resolve_architecture_category(tid, plat_key, display)
 				mut entry := map[string]json2.Any{}
 				entry['id'] = json2.Any(tid)
@@ -2452,8 +2728,8 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			}
 		}
 		configs[tid] = ad.build_config(work_dir, cfg.cols, cfg.rows, 100_000)!
-		if tid == 'footclient' {
-			// footclient is strictly measured in server/client mode, never in standalone startup blocks.
+		if tid in ['footclient', 'tmux'] {
+			// Server/client terminals are measured in dedicated server_client blocks, never standalone startup blocks.
 			continue
 		}
 		ready_tids << tid
@@ -2514,6 +2790,60 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			entry['scrollback_scaling'] = json2.Any(map[string]json2.Any{})
 			entry['memory'] = json2.Any(json2.Null{})
 			terminal_results['footclient'] = json2.Any(entry)
+		}
+	}
+
+	// Separate tmux server/client measurement when tmux is selected and discovered (works headless too).
+	if 'tmux' in selected && 'tmux' !in terminal_results {
+		tx_ad := adapters['tmux']
+		tx_bin := tx_ad.binary_path or { '' }
+		if cfg.probe_only {
+			mut entry := map[string]json2.Any{}
+			entry['id'] = json2.Any('tmux')
+			entry['name'] = json2.Any(tx_ad.display_name)
+			entry['architecture_mode'] = json2.Any('server_client')
+			entry['architecture_category'] = json2.Any('server_client')
+			entry['status'] = json2.Any('not_run')
+			entry['classification'] = json2.Any(Classification.not_run.code())
+			entry['skip_reason'] = json2.Any('probe-only mode (--probe-only)')
+			entry['version'] = opt_str_any(tx_ad.version)
+			entry['binary'] = opt_str_any(tx_ad.binary_path)
+			entry['size'] = json2.Any(sizes['tmux'])
+			entry['startup_cold'] = summarize_ms([]f64{}).to_any()
+			entry['startup_warm'] = summarize_ms([]f64{}).to_any()
+			entry['cold_standalone'] = json2.Any(json2.Null{})
+			entry['warm_standalone'] = json2.Any(json2.Null{})
+			entry['server_client'] = json2.Any(json2.Null{})
+			entry['vt_throughput'] = json2.Any(map[string]json2.Any{})
+			entry['scrollback_scaling'] = json2.Any(map[string]json2.Any{})
+			entry['memory'] = json2.Any(json2.Null{})
+			terminal_results['tmux'] = json2.Any(entry)
+		} else {
+			sc := measure_tmux_server_client(tx_bin, configs['tmux'], work_dir, env_info,
+				cfg.window_sweep_counts, math.max(1, cfg.runs), 30.0)
+			sc_st := (sc['status'] or { json2.Any('failed') }).str()
+			sc_cls := (sc['classification'] or { json2.Any(Classification.fail.code()) }).str()
+			mut entry := map[string]json2.Any{}
+			entry['id'] = json2.Any('tmux')
+			entry['name'] = json2.Any(tx_ad.display_name)
+			entry['architecture_mode'] = json2.Any('server_client')
+			entry['architecture_category'] = json2.Any('server_client')
+			entry['status'] = json2.Any(sc_st)
+			entry['classification'] = json2.Any(sc_cls)
+			entry['skip_reason'] = sc['skip_reason'] or { json2.Any(json2.Null{}) }
+			entry['version'] = opt_str_any(tx_ad.version)
+			entry['binary'] = opt_str_any(tx_ad.binary_path)
+			entry['size'] = json2.Any(sizes['tmux'])
+			// Never conflate server/client with cold/warm standalone!
+			entry['startup_cold'] = summarize_ms([]f64{}).to_any()
+			entry['startup_warm'] = summarize_ms([]f64{}).to_any()
+			entry['cold_standalone'] = json2.Any(json2.Null{})
+			entry['warm_standalone'] = json2.Any(json2.Null{})
+			entry['server_client'] = json2.Any(sc)
+			entry['vt_throughput'] = json2.Any(map[string]json2.Any{})
+			entry['scrollback_scaling'] = json2.Any(map[string]json2.Any{})
+			entry['memory'] = json2.Any(json2.Null{})
+			terminal_results['tmux'] = json2.Any(entry)
 		}
 	}
 

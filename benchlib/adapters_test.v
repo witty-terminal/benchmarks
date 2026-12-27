@@ -233,3 +233,70 @@ fn test_frame_pacing_summary_and_jank_calculation() {
 	empty_fp := summarize_frame_pacing([]f64{}, 60.0, []f64{})
 	assert (empty_fp['classification'] or { json2.Any('') }).str() == 'INVALID_MEASUREMENT'
 }
+
+fn test_tmux_server_client_probe_and_isolation() {
+	if host_platform_key() != 'linux' {
+		return
+	}
+	if tmux_bin := os.find_abs_path_of_executable('tmux') {
+		probe_rep := run_suite(
+			terminals:   ['tmux']
+			probe_only:  true
+			tmux_bin:    tmux_bin
+			payload_scale: 0.001
+		) or {
+			assert false, err.msg()
+			return
+		}
+		plats := (probe_rep['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		lin := (plats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		terms := (lin['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		tx := (terms['tmux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		assert (tx['architecture_mode'] or { json2.Any('') }).str() == 'server_client'
+		assert (tx['architecture_category'] or { json2.Any('') }).str() == 'server_client'
+		assert (tx['cold_standalone'] or { json2.Any('bad') }) is json2.Null
+		assert (tx['warm_standalone'] or { json2.Any('bad') }) is json2.Null
+
+		// Run live isolated tmux server_client benchmark (headless, no GUI needed) and confirm clean teardown
+		live_rep := run_suite(
+			terminals:             ['tmux']
+			probe_only:            false
+			runs:                  1
+			cold_runs:             0
+			warmup_runs:           0
+			vt_runs:               1
+			vt_warmup:             0
+			payload_scale:         0.001
+			window_sweep_counts:   [1]
+			skip_idle_power:       true
+			skip_scrollback_scaling: true
+			skip_frame_pacing:     true
+			tmux_bin:              tmux_bin
+			override_env:          {
+				'os':               json2.Any('Linux')
+				'cgroup':           json2.Any({ 'cgroup_throttled': json2.Any(false) })
+				'cgroup_throttled': json2.Any(false)
+				'ram_available_bytes': json2.Any(i64(4) * 1024 * 1024 * 1024)
+				'display':          json2.Any({
+					'available':            json2.Any(false)
+					'gui_window_available': json2.Any(false)
+					'display_backend':      json2.Any('none')
+				})
+			}
+		) or {
+			assert false, err.msg()
+			return
+		}
+		lplats := (live_rep['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		llin := (lplats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		lterms := (llin['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		ltx := (lterms['tmux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		assert (ltx['classification'] or { json2.Any('') }).str() == 'PASS'
+		assert (ltx['architecture_mode'] or { json2.Any('') }).str() == 'server_client'
+		assert (ltx['cold_standalone'] or { json2.Any('bad') }) is json2.Null
+		sc := (ltx['server_client'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		srv_pid := (sc['server_pid'] or { json2.Any(0) }).int()
+		assert srv_pid > 0
+		assert !os.exists('/proc/${srv_pid}')
+	}
+}
