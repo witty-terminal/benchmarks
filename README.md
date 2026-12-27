@@ -5,6 +5,9 @@ Reproducible, cross-platform pure-V (`.vsh` + `benchlib/`) benchmark suite compa
 (standalone `foot` AND daemonized `foot --server` / `footclient`), **XTerm**, **Rio**, and
 **tmux** on Linux (`ubuntu-26.04`), macOS (`macos-15`), and Windows (`windows-2022`).
 
+Track upcoming benchmark gates and Witty milestones on the
+[Witty Roadmap](https://github.com/orgs/witty-terminal/projects/1).
+
 ## Methodology (Schema `4.0.0`)
 
 Every published result in this repository adheres to strict reproducibility and statistical rules:
