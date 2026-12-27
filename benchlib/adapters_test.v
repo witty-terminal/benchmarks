@@ -40,12 +40,15 @@ fn test_terminal_adapters_configs_and_commands() {
 		'foot':       os.join_path(tmp, 'foot')
 		'footclient': os.join_path(tmp, 'footclient')
 		'xterm':      os.join_path(tmp, 'xterm')
+		'rio':        os.join_path(tmp, 'rio')
+		'tmux':       os.join_path(tmp, 'tmux')
 	}
 	for tid, bpath in fake_bins {
 		os.write_file(bpath, '#!/bin/sh\necho "${tid} 1.0.0"\n') or { assert false }
 		os.chmod(bpath, 0o755) or { assert false }
 	}
 
+	assert terminal_order.len == 10
 	for tid in terminal_order {
 		ad := discover_terminal(tid, explicit_bin: fake_bins[tid])
 		assert (ad.binary_path or { '' }) != ''
@@ -59,8 +62,22 @@ fn test_terminal_adapters_configs_and_commands() {
 			return
 		}
 		assert cmd.len >= 2
-		assert cmd[cmd.len - 1] == '/bin/true'
+		if tid == 'tmux' {
+			assert 'wait-for' in cmd
+			assert 'new-session' in cmd
+		} else {
+			assert cmd[cmd.len - 1] == '/bin/true'
+		}
 	}
+
+	// Verify rio RIO_CONFIG_HOME env isolation, tmux headless compatibility, and xterm resource config
+	rio_ad := discover_terminal('rio', explicit_bin: fake_bins['rio'])
+	rcfg := rio_ad.build_config(tmp, 120, 40, 10_000) or {
+		assert false
+		return
+	}
+	renv := rio_ad.build_launch_env(rcfg)
+	assert (renv['RIO_CONFIG_HOME'] or { '' }) == os.dir(rcfg)
 
 	// Verify xterm resource file and footclient server-socket support
 	xterm_ad := discover_terminal('xterm', explicit_bin: fake_bins['xterm'])
@@ -109,6 +126,23 @@ fn test_display_compatibility_and_architecture_categories() {
 
 	ok_xt_x11, _, _, _ := check_display_compatibility('xterm', 'linux', x11_disp)
 	assert ok_xt_x11
+
+	// tmux works even headless with no display server on Linux
+	headless_disp := detect_display(platform_name: 'linux', env: map[string]string{})
+	ok_tmux_hl, _, cls_tmux_hl, _ := check_display_compatibility('tmux', 'linux', headless_disp)
+	assert ok_tmux_hl
+	assert cls_tmux_hl == 'PASS'
+	assert resolve_architecture_category('tmux', 'linux', headless_disp) == 'server_client'
+
+	// Xvnc display backend separation
+	xvnc_disp := detect_display(
+		platform_name: 'linux'
+		env:           {
+			'DISPLAY':     ':95'
+			'XVNC_SERVER': '1'
+		}
+	)
+	assert resolve_architecture_category('xterm', 'linux', xvnc_disp) == 'xvnc'
 
 	// Strict category separation checks
 	assert resolve_architecture_category('footclient', 'linux', wl_disp) == 'server_client'
@@ -160,16 +194,34 @@ fn test_scrollback_and_window_sweep_safety_gates() {
 	os.chmod(mock_wb, 0o755) or { assert false }
 	assert !probe_witty_bench_max_scrollback(mock_wb)
 
-	payloads := materialize_payloads(tmp, default_seed, 0.001, 24, 80, ['dense_ascii']) or {
+	payloads := materialize_payloads(tmp, default_seed, 0.001, 24, 80, []string{}) or {
 		assert false, err.msg()
 		return
 	}
 	ib := run_witty_internal_bench(mock_wb, payloads, 1, 0, 24, 80, [0, 100_000])
 	bms := (ib['benchmarks'] or { json2.Any(map[string]json2.Any{}) }).as_map()
-	tier_entry := (bms['terminal-stream:dense_ascii:max_scrollback=100000'] or {
-		json2.Any(map[string]json2.Any{})
-	}).as_map()
-	assert (tier_entry['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+	for wl in ['dense_ascii', 'sgr_color_flood', 'unicode_grapheme', 'alt_screen_tui'] {
+		tier_entry := (bms['terminal-stream:${wl}:max_scrollback=100000'] or {
+			json2.Any(map[string]json2.Any{})
+		}).as_map()
+		assert (tier_entry['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+	}
+
+	// Verify witty Wave-3 capability probe (--server/--headless/--agent/session/--screenshot)
+	wcaps_absent := probe_witty_server_capabilities(mock_wb)
+	assert (wcaps_absent['supports_headless'] or { json2.Any(true) }).bool() == false
+	assert (wcaps_absent['headless_agent_classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+
+	mock_w3 := os.join_path(tmp, 'witty_w3')
+	os.write_file(mock_w3, '#!/bin/sh\necho "witty --server --headless --agent --screenshot session"\n') or {
+		assert false
+	}
+	os.chmod(mock_w3, 0o755) or { assert false }
+	wcaps_present := probe_witty_server_capabilities(mock_w3)
+	assert (wcaps_present['supports_server'] or { json2.Any(false) }).bool() == true
+	assert (wcaps_present['supports_headless'] or { json2.Any(false) }).bool() == true
+	assert (wcaps_present['supports_agent'] or { json2.Any(false) }).bool() == true
+	assert (wcaps_present['headless_agent_classification'] or { json2.Any('') }).str() == 'NOT_RUN'
 }
 
 fn test_frame_pacing_summary_and_jank_calculation() {

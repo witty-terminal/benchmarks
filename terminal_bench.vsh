@@ -68,7 +68,7 @@ fn main() {
 	mut fp := flag.new_flag_parser(os.args)
 	fp.application('terminal_bench.vsh')
 	fp.version(benchlib.schema_version)
-	fp.description('Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty, wezterm, foot)')
+	fp.description('Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty, wezterm, foot, xterm, rio, tmux)')
 	fp.skip_executable()
 
 	terminals := fp.string_multi('terminal', 0, 'Restrict to specific terminal(s); defaults to all configured terminals')
@@ -87,7 +87,8 @@ fn main() {
 	scrollback_tiers_raw := fp.string('scrollback-tiers', 0, '1000,100000,1000000,10000000', 'Comma-separated live-PTY scrollback line tiers')
 	vte_tiers_raw := fp.string('vte-scrollback-tiers', 0, '0,100000,1000000', 'Comma-separated witty-bench max-scrollback tiers')
 	window_sweep_raw := fp.string('window-sweep-counts', 0, '1,5,10,25', 'Comma-separated window counts for server/client scalability sweep')
-	wayland_backend := fp.string('wayland-backend', 0, 'none', 'Optional isolated Wayland hook (none|auto|weston-headless)')
+	wayland_backend := fp.string('wayland-backend', 0, 'none', 'Optional isolated Wayland hook (none|auto|weston-headless|cage-headless)')
+	x11_backend := fp.string('x11-backend', 0, 'none', 'Optional isolated X11 server hook (none|auto|xvnc)')
 	skip_idle_power := fp.bool('skip-idle-power', 0, false, 'Skip idle_power measurement')
 	skip_scrollback_scaling := fp.bool('skip-scrollback-scaling', 0, false, 'Skip scrollback_scaling measurement')
 	skip_frame_pacing := fp.bool('skip-frame-pacing', 0, false, 'Skip first_frame and frame_pacing measurement')
@@ -105,6 +106,8 @@ fn main() {
 	foot_bin := fp.string('foot-bin', 0, '', 'Path to foot binary')
 	footclient_bin := fp.string('footclient-bin', 0, '', 'Path to footclient binary')
 	xterm_bin := fp.string('xterm-bin', 0, '', 'Path to xterm binary')
+	rio_bin := fp.string('rio-bin', 0, '', 'Path to rio binary')
+	tmux_bin := fp.string('tmux-bin', 0, '', 'Path to tmux binary')
 	witty_repo := fp.string('witty-repo', 0, 'witty-terminal/witty', 'Witty repository slug')
 	witty_ref := fp.string('witty-ref', 0, 'master', 'Witty branch, tag, or commit')
 	witty_commit := fp.string('witty-commit', 0, '', 'Witty commit SHA')
@@ -163,6 +166,7 @@ fn main() {
 		vte_scrollback_tiers:    vte_tiers
 		window_sweep_counts:     sweep_counts
 		wayland_backend:         wayland_backend
+		x11_backend:             x11_backend
 		skip_idle_power:         skip_idle_power
 		skip_scrollback_scaling: skip_scrollback_scaling
 		skip_frame_pacing:       skip_frame_pacing
@@ -180,6 +184,8 @@ fn main() {
 		foot_bin:                foot_bin
 		footclient_bin:          footclient_bin
 		xterm_bin:               xterm_bin
+		rio_bin:                 rio_bin
+		tmux_bin:                tmux_bin
 		witty_repo:              witty_repo
 		witty_ref:               witty_ref
 		witty_commit:            witty_commit

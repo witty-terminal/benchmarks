@@ -8,10 +8,23 @@ fn repo_root_dir() string {
 }
 
 fn test_agent_workloads_tokenizers_and_estimation_separation() {
-	sample := 'error: cannot assign `u32` to `u8` at line 142'
+	sample := "error: don't assign `u32` (1000000) to `u8` at line 142 \x1b[31mFAIL\x1b[0m\r\n"
+	toks_arr := bpe_encode_tokens(sample)
+	assert toks_arr.join('') == sample
+	assert toks_arr.len < sample.len
+	assert 'error' in toks_arr
+	assert pretokenize_bpe_chunks('1000000') == ['100', '000', '0']
+	assert '100' in toks_arr
+	assert '000' in toks_arr
+
 	toks := count_measured_text_tokens(sample)
-	assert toks > 5
+	assert toks == toks_arr.len
 	assert count_measured_text_tokens('') == 0
+	assert count_bpe_tokens('') == 0
+
+	// Arbitrary unseen ASCII + multi-byte UTF-8 preserves exact bytes lossless via byte fallback
+	utf8_sample := 'zzzzqqq 🚀 日本語'
+	assert bpe_encode_tokens(utf8_sample).join('') == utf8_sample
 
 	img_toks, tiles := estimate_vision_tile_tokens(960, 640)
 	assert tiles == 4
@@ -71,6 +84,10 @@ fn test_agent_workloads_fixtures_and_full_eval() {
 	// Screenshot modes explicitly marked is_estimated: true
 	wiz_a := (wiz_modes['A_screenshot'] or { json2.Any(map[string]json2.Any{}) }).as_map()
 	assert (wiz_a['is_estimated'] or { json2.Any(false) }).bool() == true
+
+	tm := (rep['token_methodology'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (tm['text_tokenizer'] or { json2.Any('') }).str().contains('byte_bpe')
+	assert (tm['bpe_rank_merges'] or { json2.Any(0) }).int() > 50
 
 	md := render_agent_workloads_markdown(rep)
 	assert md.contains('Observation Mode Totals')

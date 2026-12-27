@@ -204,3 +204,93 @@ fn test_idle_activity_delta_computation() {
 	assert (delta['wakeups_per_sec'] or { json2.Any(0.0) }).f64() == 5.0
 	assert (delta['total_ctxt_switches'] or { json2.Any(0) }).int() == 27
 }
+
+fn test_headless_wayland_cage_selection_and_xvnc_detection() {
+	// Auto prefers weston, falls back cleanly to cage when weston is missing
+	comp1, bin1 := select_headless_wayland_compositor('auto', {
+		'cage': '/usr/bin/cage'
+	}) or {
+		assert false, err.msg()
+		return
+	}
+	assert comp1 == 'cage'
+	assert bin1 == '/usr/bin/cage'
+
+	comp2, _ := select_headless_wayland_compositor('auto', {
+		'weston': '/usr/bin/weston'
+		'cage':   '/usr/bin/cage'
+	}) or {
+		assert false, err.msg()
+		return
+	}
+	assert comp2 == 'weston'
+
+	mut missing_err := false
+	_ = select_headless_wayland_compositor('cage-headless', map[string]string{}) or {
+		missing_err = true
+		'', ''
+	}
+	assert missing_err
+
+	// Xvnc probe + display classification + free display allocator
+	srv := probe_x11_servers(fn (name string) ?string {
+		return match name {
+			'Xvnc' { '/usr/bin/Xvnc' }
+			'Xvfb' { '/usr/bin/Xvfb' }
+			else { none }
+		}
+	})
+	assert (srv['Xvnc'] or { json2.Any('') }).str() == '/usr/bin/Xvnc'
+	assert (srv['Xvfb'] or { json2.Any('') }).str() == '/usr/bin/Xvfb'
+
+	xvnc_disp := detect_display(
+		platform_name: 'linux'
+		env:           {
+			'DISPLAY':     ':95'
+			'XVNC_SERVER': '1'
+		}
+	)
+	assert (xvnc_disp['display_backend'] or { json2.Any('') }).str() == 'xvnc'
+
+	tmp := make_temp_dir('bench_xvnc_free')
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	sock_dir := os.join_path(tmp, 'x11')
+	lock_dir := os.join_path(tmp, 'locks')
+	os.mkdir_all(sock_dir) or { assert false }
+	os.mkdir_all(lock_dir) or { assert false }
+	os.write_file(os.join_path(sock_dir, 'X95'), '') or { assert false }
+	os.write_file(os.join_path(lock_dir, '.X96-lock'), '123\n') or { assert false }
+	free_d := find_free_x_display(95, 99, sock_dir, lock_dir) or {
+		assert false
+		return
+	}
+	assert free_d == 97
+
+	assert start_xvnc_session('none').classification == 'NOT_RUN'
+	assert start_xvnc_session('bogus').classification == 'UNSUPPORTED'
+
+	// Live isolated cage headless session test when cage is installed on Linux (must not touch live session env)
+	if host_platform_key() == 'linux' {
+		if _ := os.find_abs_path_of_executable('cage') {
+			orig_wl := os.getenv_opt('WAYLAND_DISPLAY')
+			cage_dir := make_temp_dir('bench_cage_live')
+			defer {
+				os.rmdir_all(cage_dir) or {}
+			}
+			mut sess := start_headless_wayland_session(cage_dir, 'cage-headless')
+			if sess.status == 'ok' {
+				defer {
+					sess.stop()
+				}
+				assert sess.backend == 'headless_wayland'
+				assert sess.compositor_name == 'cage'
+				assert sess.xdg_runtime.starts_with(cage_dir)
+				assert os.exists(os.join_path(sess.xdg_runtime, sess.socket_name))
+				assert os.getenv_opt('WAYLAND_DISPLAY') == orig_wl
+				sess.stop()
+			}
+		}
+	}
+}

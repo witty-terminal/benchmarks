@@ -374,6 +374,19 @@ pub fn run_witty_internal_bench(witty_bench_bin string, payloads map[string]map[
 		upath := (uni_meta['path'] or { json2.Any('') }).str()
 		ubytes := (uni_meta['bytes'] or { json2.Any(0) }).i64()
 		cases << InternalBenchCase{
+			label: 'terminal-stream:unicode_grapheme'
+			args:  ['+terminal-stream', '--terminal-rows=${rows}', '--terminal-cols=${cols}', '--data=${upath}']
+			bytes: ubytes
+		}
+		for tier in scrollback_tiers {
+			cases << InternalBenchCase{
+				label:          'terminal-stream:unicode_grapheme:max_scrollback=${tier}'
+				args:           ['+terminal-stream', '--terminal-rows=${rows}', '--terminal-cols=${cols}', '--max-scrollback=${tier}', '--data=${upath}']
+				bytes:          ubytes
+				scrollback_val: tier
+			}
+		}
+		cases << InternalBenchCase{
 			label: 'codepoint-width:simd'
 			args:  ['+codepoint-width', '--mode=simd', '--data=${upath}']
 			bytes: ubytes
@@ -381,6 +394,20 @@ pub fn run_witty_internal_bench(witty_bench_bin string, payloads map[string]map[
 	}
 	if tui_meta := payloads['alt_screen_tui'] {
 		tpath := (tui_meta['path'] or { json2.Any('') }).str()
+		tbytes := (tui_meta['bytes'] or { json2.Any(0) }).i64()
+		cases << InternalBenchCase{
+			label: 'terminal-stream:alt_screen_tui'
+			args:  ['+terminal-stream', '--terminal-rows=${rows}', '--terminal-cols=${cols}', '--data=${tpath}']
+			bytes: tbytes
+		}
+		for tier in scrollback_tiers {
+			cases << InternalBenchCase{
+				label:          'terminal-stream:alt_screen_tui:max_scrollback=${tier}'
+				args:           ['+terminal-stream', '--terminal-rows=${rows}', '--terminal-cols=${cols}', '--max-scrollback=${tier}', '--data=${tpath}']
+				bytes:          tbytes
+				scrollback_val: tier
+			}
+		}
 		cases << InternalBenchCase{
 			label: 'screen-clone:clone'
 			args:  ['+screen-clone', '--mode=clone', '--terminal-rows=${rows}', '--terminal-cols=${cols}', '--data=${tpath}']

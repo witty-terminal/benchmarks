@@ -62,37 +62,10 @@ pub:
 	reason         ?string
 }
 
-// count_measured_text_tokens counts exact deterministic lexical tokens over UTF-8 text:
-// alphanumeric/underscore runs, individual punctuation runs, and newlines.
+// count_measured_text_tokens counts exact deterministic subword tokens using the
+// embedded byte-level BPE tokenizer (cl100k-style pre-tokenization + ranked merges + byte fallback).
 pub fn count_measured_text_tokens(text string) int {
-	if text.len == 0 {
-		return 0
-	}
-	mut tokens := 0
-	mut in_word := false
-	mut in_punct := false
-	for b in text.bytes() {
-		is_word := (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
-			|| b == `_` || b >= 0x80
-		is_ws := b == ` ` || b == `\t` || b == `\r` || b == `\n`
-		if is_word {
-			if !in_word {
-				tokens++
-				in_word = true
-			}
-			in_punct = false
-		} else if is_ws {
-			in_word = false
-			in_punct = false
-		} else {
-			in_word = false
-			if !in_punct {
-				tokens++
-				in_punct = true
-			}
-		}
-	}
-	return tokens
+	return count_bpe_tokens(text)
 }
 
 // estimate_vision_tile_tokens computes documented high-detail image tile tokens (explicitly marked estimated).
@@ -224,6 +197,7 @@ fn make_mode_measurement(mode string, text_payload string, est_img_tokens int, t
 	text_bytes := text_payload.len
 	text_lines := if text_payload.len == 0 { 0 } else { text_payload.split_into_lines().len }
 	text_tokens := count_measured_text_tokens(text_payload)
+	lexical_tokens := count_lexical_text_tokens(text_payload)
 
 	if mode == 'A_screenshot' {
 		m['token_measurement_type'] = json2.Any('estimated_vision_tile_model')
@@ -231,6 +205,7 @@ fn make_mode_measurement(mode string, text_payload string, est_img_tokens int, t
 		m['measured_text_bytes'] = json2.Any(0)
 		m['measured_text_lines'] = json2.Any(0)
 		m['measured_text_tokens'] = json2.Any(0)
+		m['measured_lexical_tokens'] = json2.Any(0)
 		m['estimated_image_tokens'] = json2.Any(est_img_tokens)
 		m['vision_tiles_512'] = json2.Any(tiles)
 		m['total_tokens_effective'] = json2.Any(est_img_tokens)
@@ -240,6 +215,7 @@ fn make_mode_measurement(mode string, text_payload string, est_img_tokens int, t
 		m['measured_text_bytes'] = json2.Any(text_bytes)
 		m['measured_text_lines'] = json2.Any(text_lines)
 		m['measured_text_tokens'] = json2.Any(text_tokens)
+		m['measured_lexical_tokens'] = json2.Any(lexical_tokens)
 		m['estimated_image_tokens'] = json2.Any(est_img_tokens)
 		m['vision_tiles_512'] = json2.Any(tiles)
 		m['total_tokens_effective'] = json2.Any(est_img_tokens + text_tokens)
@@ -249,6 +225,7 @@ fn make_mode_measurement(mode string, text_payload string, est_img_tokens int, t
 		m['measured_text_bytes'] = json2.Any(text_bytes)
 		m['measured_text_lines'] = json2.Any(text_lines)
 		m['measured_text_tokens'] = json2.Any(text_tokens)
+		m['measured_lexical_tokens'] = json2.Any(lexical_tokens)
 		m['estimated_image_tokens'] = json2.Any(0)
 		m['vision_tiles_512'] = json2.Any(0)
 		m['total_tokens_effective'] = json2.Any(text_tokens)
@@ -381,7 +358,8 @@ pub fn evaluate_agent_workloads(cfg AgentWorkloadConfig) !map[string]json2.Any {
 	}
 
 	mut token_method := map[string]json2.Any{}
-	token_method['text_tokenizer'] = json2.Any('deterministic lexical tokenizer (alnum/underscore runs + punctuation runs over UTF-8)')
+	token_method['text_tokenizer'] = json2.Any('embedded_deterministic_byte_bpe_v1 (cl100k-style 3-digit/contraction pre-tokenization + ranked subword merges + 256-byte fallback)')
+	token_method['bpe_rank_merges'] = json2.Any(bpe_ranks_cached.len)
 	token_method['text_measurement_kind'] = json2.Any('measured_exact_tokens')
 	token_method['vision_cost_model'] = json2.Any('85 + 170 * ceil(width/512) * ceil(height/512)')
 	token_method['vision_measurement_kind'] = json2.Any('estimated_vision_tile_model')
@@ -432,6 +410,6 @@ pub fn render_agent_workloads_markdown(report map[string]json2.Any) string {
 		sb.writeln('| `${mode}` | ${wm} | ${wu} | ${mt} | ${mb} | ${ei_str} | `${lw}` |')
 	}
 	sb.writeln('')
-	sb.writeln('Note: Measured text tokens come directly from the deterministic lexical tokenizer over fixture streams (`is_estimated: false`). Image tokens use the documented 512px tile model (`is_estimated: true`) and are never blended into measured text metrics.')
+	sb.writeln('Note: Measured text tokens come from the embedded deterministic byte-level BPE tokenizer (`is_estimated: false`). Image tokens use the documented 512px tile model (`is_estimated: true`) and are never blended into measured text metrics.')
 	return sb.str()
 }

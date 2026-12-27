@@ -2,8 +2,8 @@
 
 Reproducible, cross-platform pure-V (`.vsh` + `benchlib/`) benchmark suite comparing **Witty**
 (`witty-terminal/witty`) against **Ghostty**, **Kitty**, **Alacritty**, **WezTerm**, **Foot**
-(standalone `foot` AND daemonized `foot --server` / `footclient`), and **XTerm** on Linux
-(`ubuntu-26.04`), macOS (`macos-15`), and Windows (`windows-2022`).
+(standalone `foot` AND daemonized `foot --server` / `footclient`), **XTerm**, **Rio**, and
+**tmux** on Linux (`ubuntu-26.04`), macOS (`macos-15`), and Windows (`windows-2022`).
 
 ## Methodology (Schema `4.0.0`)
 
@@ -28,8 +28,9 @@ Every published result in this repository adheres to strict reproducibility and 
      server/client architectures (`server_cold_init`, `client_first_window`,
      `client_subsequent_window`, `server_total_rss`, and `1/5/10/25` window scalability sweeps).
    - Every terminal records explicit `display_backend` (`native_wayland`, `headless_wayland`,
-     `nested_wayland`, `xwayland`, `xvfb`, `native_x11`, `native_macos`, `native_windows`) and
-     `architecture_category` metadata.
+     `nested_wayland`, `xwayland`, `xvfb`, `xvnc`, `native_x11`, `native_macos`,
+     `native_windows`) and `architecture_category` metadata, with isolated `--wayland-backend`
+     (`auto|weston-headless|cage-headless`) and `--x11-backend` (`auto|xvnc`) hooks.
    - Cold runs use `posix_fadvise(..., POSIX_FADV_DONTNEED)` on Linux and record per-OS cache
      semantics.
 5. **Throttled Environment Guards:** `environment.cgroup` records cgroup v1/v2 CPU quotas and
@@ -62,8 +63,9 @@ Every published result in this repository adheres to strict reproducibility and 
   `ps`, and Windows `GetProcessMemoryInfo`.
 - **Deterministic AI-Agent Workloads (`agent_workloads.vsh` + `agent-workloads/`):**
   Compares 9 observation modes (`A_screenshot` through `I_hybrid`) across 8 fixture workloads,
-  separating exact measured lexical text tokens from estimated vision tile token costs, and gating
-  live `witty --headless` / `--agent` / `session` runs until Wave-3 CLI flags land.
+  separating exact measured embedded byte-level BPE text tokens (`is_estimated: false`) from
+  estimated vision tile token costs (`is_estimated: true`), and gating live `witty --headless` /
+  `--agent` / `session` runs until Wave-3 CLI flags land.
 
 ## Repository Layout
 

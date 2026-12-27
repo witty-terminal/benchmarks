@@ -132,6 +132,30 @@ pub:
 	skip_reason           ?string
 }
 
+fn shell_quote_arg(s string) string {
+	return "'" + s.replace("'", "'\"'\"'") + "'"
+}
+
+pub fn (a &TerminalAdapter) build_launch_env(config_path string) map[string]string {
+	mut env := map[string]string{}
+	if a.terminal_id == 'rio' && config_path != '' {
+		env['RIO_CONFIG_HOME'] = os.dir(config_path)
+	}
+	return env
+}
+
+fn apply_adapter_env(mut p os.Process, adapter &TerminalAdapter, config_path string) {
+	extra := adapter.build_launch_env(config_path)
+	if extra.len == 0 {
+		return
+	}
+	mut env := os.environ()
+	for k, v in extra {
+		env[k] = v
+	}
+	p.set_environment(env)
+}
+
 pub fn (a &TerminalAdapter) supports_screenshot() bool {
 	return a.terminal_id == 'witty'
 }
@@ -224,6 +248,36 @@ pub fn (a &TerminalAdapter) build_config(work_dir string, cols int, rows int, sc
 		].join('\n'))!
 		return cfg
 	}
+	if a.terminal_id == 'rio' {
+		rio_dir := os.join_path(work_dir, 'rio_cfg_${scrollback_lines}')
+		os.mkdir_all(rio_dir)!
+		cfg := os.join_path(rio_dir, 'config.toml')
+		os.write_file(cfg, [
+			'confirm-before-quit = false',
+			'',
+			'[window]',
+			'columns = ${cols}',
+			'rows = ${rows}',
+			'mode = "Windowed"',
+			'',
+			'[renderer]',
+			'scrollback-history-limit = ${sb_lines}',
+			'',
+		].join('\n'))!
+		return cfg
+	}
+	if a.terminal_id == 'tmux' {
+		cfg := os.join_path(work_dir, 'tmux-${scrollback_lines}.conf')
+		os.write_file(cfg, [
+			'# grid=${cols}x${rows}',
+			'set -g history-limit ${sb_lines}',
+			'set -g status off',
+			'set -g escape-time 0',
+			'set -g exit-empty on',
+			'',
+		].join('\n'))!
+		return cfg
+	}
 	return error('unsupported terminal_id ${a.terminal_id}')
 }
 
@@ -286,6 +340,35 @@ pub fn (a &TerminalAdapter) build_launch_cmd(child_cmd []string, config_path str
 		cmd << child_cmd
 		return cmd
 	}
+	if a.terminal_id == 'rio' {
+		mut cmd := [exe, '-e']
+		cmd << child_cmd
+		return cmd
+	}
+	if a.terminal_id == 'tmux' {
+		mut cols := '120'
+		mut rows := '40'
+		if txt := os.read_file(config_path) {
+			for line in txt.split_into_lines() {
+				if line.starts_with('# grid=') {
+					dims := line.all_after('=').trim_space().split('x')
+					if dims.len == 2 {
+						cols = dims[0]
+						rows = dims[1]
+					}
+				}
+			}
+		}
+		sock := 'witty-bench-tmux-${os.getpid()}'
+		mut qargs := []string{cap: child_cmd.len}
+		for c in child_cmd {
+			qargs << shell_quote_arg(c)
+		}
+		done_sig := 'witty_done_${os.getpid()}'
+		pane_cmd := '${qargs.join(" ")}; ${shell_quote_arg(exe)} -L ${sock} wait-for -S ${done_sig}'
+		return [exe, '-f', config_path, '-L', sock, 'new-session', '-d', '-x', cols, '-y', rows,
+			pane_cmd, ';', 'wait-for', done_sig]
+	}
 	return error('unsupported terminal_id ${a.terminal_id}')
 }
 
@@ -322,6 +405,9 @@ pub fn windows_app_candidates(terminal_id string) []string {
 		'wezterm' {
 			cands << os.join_path(prog, 'WezTerm', 'wezterm.exe')
 			cands << os.join_path(prog, 'WezTerm', 'wezterm-gui.exe')
+		}
+		'rio' {
+			cands << os.join_path(prog, 'Rio', 'rio.exe')
 		}
 		else {}
 	}
@@ -522,6 +608,8 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		'foot':       'Foot'
 		'footclient': 'Foot Client'
 		'xterm':      'XTerm'
+		'rio':        'Rio'
+		'tmux':       'tmux'
 	}
 	app_bundle_names := {
 		'witty':      'Witty'
@@ -532,6 +620,8 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		'foot':       'foot'
 		'footclient': 'footclient'
 		'xterm':      'xterm'
+		'rio':        'Rio'
+		'tmux':       'tmux'
 	}
 	exe_names := {
 		'witty':      'witty'
@@ -542,6 +632,8 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		'foot':       'foot'
 		'footclient': 'footclient'
 		'xterm':      'xterm'
+		'rio':        'rio'
+		'tmux':       'tmux'
 	}
 	display_name := display_names[terminal_id] or { terminal_id }
 	app_name := app_bundle_names[terminal_id] or { terminal_id }
@@ -631,6 +723,8 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 			'${terminal_id} is a Linux Wayland-only terminal emulator'
 		} else if terminal_id == 'xterm' && plat == 'windows' {
 			'xterm requires an X11 display server (unsupported on Windows)'
+		} else if terminal_id == 'tmux' && plat == 'windows' {
+			'tmux requires a POSIX PTY environment (unsupported on native Windows)'
 		} else {
 			'${terminal_id} executable not found on PATH or standard install paths'
 		}
@@ -686,21 +780,27 @@ pub fn check_display_compatibility(terminal_id string, plat_key string, display 
 			return false, 'unsupported', Classification.unsupported.code(), 'xterm requires an X11 or XWayland DISPLAY'
 		}
 	}
+	if terminal_id == 'tmux' {
+		if plat_key == 'windows' {
+			return false, 'unsupported', Classification.unsupported.code(), 'tmux requires a POSIX PTY environment (unsupported on native Windows)'
+		}
+		return true, 'ok', Classification.pass.code(), none
+	}
 	return true, 'ok', Classification.pass.code(), none
 }
 
 pub fn resolve_architecture_category(terminal_id string, plat_key string, display map[string]json2.Any) string {
-	if terminal_id == 'footclient' {
+	if terminal_id in ['footclient', 'tmux'] {
 		return 'server_client'
 	}
 	be := (display['display_backend'] or { json2.Any('') }).str()
 	if terminal_id == 'xterm' {
-		if be in ['xvfb', 'xwayland'] {
+		if be in ['xvfb', 'xvnc', 'xwayland'] {
 			return be
 		}
 		return 'x11'
 	}
-	if be in ['native_wayland', 'headless_wayland', 'nested_wayland', 'xvfb', 'xwayland'] {
+	if be in ['native_wayland', 'headless_wayland', 'nested_wayland', 'xvfb', 'xvnc', 'xwayland'] {
 		return be
 	}
 	if (display['software_gl'] or { json2.Any(false) }).bool() {
@@ -827,6 +927,7 @@ fn run_startup_once(adapter &TerminalAdapter, config_path string, clock_cmd []st
 	t0_ns := monotonic_now_ns()
 	mut p := os.new_process(cmd[0])
 	p.set_args(cmd[1..])
+	apply_adapter_env(mut p, adapter, config_path)
 	p.set_redirect_stdio()
 	p.run()
 
@@ -1090,6 +1191,7 @@ pub fn measure_terminal_vt_throughput(adapter &TerminalAdapter, config_path stri
 
 	mut p := os.new_process(cmd[0])
 	p.set_args(cmd[1..])
+	apply_adapter_env(mut p, adapter, config_path)
 	p.set_redirect_stdio()
 	p.run()
 	sw := time.new_stopwatch()
@@ -1190,6 +1292,7 @@ pub fn measure_terminal_memory(adapter &TerminalAdapter, config_path string, scr
 
 	mut p := os.new_process(cmd[0])
 	p.set_args(cmd[1..])
+	apply_adapter_env(mut p, adapter, config_path)
 	p.set_redirect_stdio()
 	p.run()
 	defer {
@@ -1289,6 +1392,7 @@ pub fn measure_terminal_idle_power(adapter &TerminalAdapter, config_path string,
 
 	mut p := os.new_process(cmd[0])
 	p.set_args(cmd[1..])
+	apply_adapter_env(mut p, adapter, config_path)
 	p.set_redirect_stdio()
 	p.run()
 	defer {
@@ -1998,12 +2102,20 @@ pub fn probe_witty_server_capabilities(witty_bin string) map[string]json2.Any {
 		out['classification'] = json2.Any(Classification.skipped.code())
 		out['supports_server'] = json2.Any(false)
 		out['supports_new_window'] = json2.Any(false)
+		out['supports_headless'] = json2.Any(false)
+		out['supports_agent'] = json2.Any(false)
+		out['supports_session'] = json2.Any(false)
+		out['supports_screenshot'] = json2.Any(false)
 		return out
 	}
 	_, output := run_cmd_capture([witty_bin, '--help'])
 	txt := output.to_lower()
 	has_srv := txt.contains('--server')
 	has_nw := txt.contains('+new-window') || txt.contains('new-window')
+	has_headless := txt.contains('--headless')
+	has_agent := txt.contains('--agent')
+	has_session := txt.contains('session')
+	has_ss := txt.contains('--screenshot')
 	out['status'] = json2.Any(if has_srv { 'ok' } else { 'unsupported' })
 	out['classification'] = json2.Any(if has_srv {
 		Classification.pass.code()
@@ -2012,6 +2124,16 @@ pub fn probe_witty_server_capabilities(witty_bin string) map[string]json2.Any {
 	})
 	out['supports_server'] = json2.Any(has_srv)
 	out['supports_new_window'] = json2.Any(has_nw)
+	out['supports_headless'] = json2.Any(has_headless)
+	out['supports_agent'] = json2.Any(has_agent)
+	out['supports_session'] = json2.Any(has_session)
+	out['supports_screenshot'] = json2.Any(has_ss)
+	out['headless_agent_status'] = json2.Any(if has_headless && has_agent { 'not_run' } else { 'unsupported' })
+	out['headless_agent_classification'] = json2.Any(if has_headless && has_agent {
+		Classification.not_run.code()
+	} else {
+		Classification.unsupported.code()
+	})
 	if !has_srv {
 		out['skip_reason'] = json2.Any('witty --server daemon mode not exposed in this build')
 	}
@@ -2038,6 +2160,7 @@ pub:
 	vte_scrollback_tiers      []int = [0, 100_000, 1_000_000]
 	window_sweep_counts       []int = default_window_sweep_counts
 	wayland_backend           string = 'none'
+	x11_backend               string = 'none'
 	skip_idle_power           bool
 	skip_scrollback_scaling   bool
 	skip_frame_pacing         bool
@@ -2054,6 +2177,8 @@ pub:
 	foot_bin                  string
 	footclient_bin            string
 	xterm_bin                 string
+	rio_bin                   string
+	tmux_bin                  string
 	witty_repo                string = 'witty-terminal/witty'
 	witty_ref                 string = 'master'
 	witty_commit              string
@@ -2091,30 +2216,56 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		status:         'not_run'
 		classification: Classification.not_run.code()
 	}
-	prev_wl_disp := os.getenv_opt('WAYLAND_DISPLAY')
-	prev_xdg_rt := os.getenv_opt('XDG_RUNTIME_DIR')
+	mut saved_wl_env := map[string]?string{}
 	if !cfg.probe_only && cfg.wayland_backend !in ['', 'none'] {
 		wl_session = start_headless_wayland_session(work_dir, cfg.wayland_backend)
 		if wl_session.status == 'ok' {
-			os.setenv('WAYLAND_DISPLAY', wl_session.socket_name, true)
-			os.setenv('XDG_RUNTIME_DIR', wl_session.xdg_runtime, true)
-			os.setenv('WESTON_BACKEND', 'headless', true)
+			for k, v in wl_session.env_overrides {
+				saved_wl_env[k] = os.getenv_opt(k)
+				os.setenv(k, v, true)
+			}
 		}
 	}
 	defer {
 		if wl_session.status == 'ok' {
 			wl_session.stop()
-			if pw := prev_wl_disp {
-				os.setenv('WAYLAND_DISPLAY', pw, true)
-			} else {
-				os.unsetenv('WAYLAND_DISPLAY')
+			for k, old_v in saved_wl_env {
+				if ov := old_v {
+					os.setenv(k, ov, true)
+				} else {
+					os.unsetenv(k)
+				}
 			}
-			if px := prev_xdg_rt {
-				os.setenv('XDG_RUNTIME_DIR', px, true)
-			} else {
-				os.unsetenv('XDG_RUNTIME_DIR')
+		}
+	}
+
+	mut xvnc_session := XvncSession{
+		status:         'not_run'
+		classification: Classification.not_run.code()
+	}
+	mut saved_xvnc_env := map[string]?string{}
+	if !cfg.probe_only && cfg.x11_backend !in ['', 'none'] {
+		xvnc_session = start_xvnc_session(cfg.x11_backend)
+		if xvnc_session.status == 'ok' {
+			for k, v in {
+				'DISPLAY':     xvnc_session.display_name
+				'XVNC_SERVER': '1'
+			} {
+				saved_xvnc_env[k] = os.getenv_opt(k)
+				os.setenv(k, v, true)
 			}
-			os.unsetenv('WESTON_BACKEND')
+		}
+	}
+	defer {
+		if xvnc_session.status == 'ok' {
+			xvnc_session.stop()
+			for k, old_v in saved_xvnc_env {
+				if ov := old_v {
+					os.setenv(k, ov, true)
+				} else {
+					os.unsetenv(k)
+				}
+			}
 		}
 	}
 
@@ -2148,6 +2299,8 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		'foot':       cfg.foot_bin
 		'footclient': cfg.footclient_bin
 		'xterm':      cfg.xterm_bin
+		'rio':        cfg.rio_bin
+		'tmux':       cfg.tmux_bin
 	}
 
 	mut caveats := []json2.Any{}
@@ -2205,7 +2358,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		)
 		adapters[tid] = ad
 		if ad.binary_path == none {
-			is_plat_unsupported := (plat_key == 'windows' && tid in ['ghostty', 'kitty', 'foot', 'footclient', 'xterm']) ||
+			is_plat_unsupported := (plat_key == 'windows' && tid in ['ghostty', 'kitty', 'foot', 'footclient', 'xterm', 'tmux']) ||
 				(plat_key != 'linux' && tid in ['foot', 'footclient'])
 			st := if is_plat_unsupported { 'unsupported' } else { 'skipped' }
 			cls := if is_plat_unsupported {
@@ -2681,8 +2834,25 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 	if wl_session.compositor != '' {
 		wl_meta['compositor'] = json2.Any(wl_session.compositor)
 	}
+	if wl_session.compositor_name != '' {
+		wl_meta['compositor_name'] = json2.Any(wl_session.compositor_name)
+	}
 	if wl_session.reason != '' {
 		wl_meta['reason'] = json2.Any(wl_session.reason)
+	}
+
+	mut xvnc_meta := map[string]json2.Any{}
+	xvnc_meta['requested_backend'] = json2.Any(cfg.x11_backend)
+	xvnc_meta['status'] = json2.Any(xvnc_session.status)
+	xvnc_meta['classification'] = json2.Any(xvnc_session.classification)
+	if xvnc_session.server_bin != '' {
+		xvnc_meta['server_bin'] = json2.Any(xvnc_session.server_bin)
+	}
+	if xvnc_session.display_name != '' {
+		xvnc_meta['display'] = json2.Any(xvnc_session.display_name)
+	}
+	if xvnc_session.reason != '' {
+		xvnc_meta['reason'] = json2.Any(xvnc_session.reason)
 	}
 
 	mut plat_entry := map[string]json2.Any{}
@@ -2691,6 +2861,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 	plat_entry['skip_reason'] = json2.Any(json2.Null{})
 	plat_entry['environment'] = json2.Any(env_info)
 	plat_entry['headless_wayland_hook'] = json2.Any(wl_meta)
+	plat_entry['headless_x11_hook'] = json2.Any(xvnc_meta)
 	plat_entry['experimental_design'] = json2.Any(exp_design)
 	plat_entry['terminals'] = json2.Any(terminal_results)
 	plat_entry['witty_internal_bench'] = json2.Any(internal_bench)

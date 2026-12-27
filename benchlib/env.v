@@ -611,6 +611,61 @@ pub fn probe_headless_wayland_compositors() map[string]json2.Any {
 	return out
 }
 
+pub fn probe_x11_servers(which_fn ?fn (string) ?string) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	for name in ['xvfb-run', 'Xvfb', 'Xvnc'] {
+		found := if wf := which_fn {
+			wf(name)
+		} else {
+			if p := os.find_abs_path_of_executable(name) { ?string(p) } else { ?string(none) }
+		}
+		if p := found {
+			out[name] = json2.Any(p)
+		} else {
+			out[name] = json2.Any(json2.Null{})
+		}
+	}
+	return out
+}
+
+pub fn select_headless_wayland_compositor(requested string, available map[string]string) !(string, string) {
+	req := requested.trim_space().to_lower()
+	match req {
+		'weston-headless', 'weston' {
+			if p := available['weston'] {
+				if p != '' {
+					return 'weston', p
+				}
+			}
+			return error('weston binary not installed for headless Wayland')
+		}
+		'cage-headless', 'cage' {
+			if p := available['cage'] {
+				if p != '' {
+					return 'cage', p
+				}
+			}
+			return error('cage binary not installed for headless Wayland')
+		}
+		'auto' {
+			if p := available['weston'] {
+				if p != '' {
+					return 'weston', p
+				}
+			}
+			if p := available['cage'] {
+				if p != '' {
+					return 'cage', p
+				}
+			}
+			return error('no supported headless Wayland compositor installed (tried weston, cage)')
+		}
+		else {
+			return error('unsupported --wayland-backend=${requested} (expected none|auto|weston-headless|cage-headless)')
+		}
+	}
+}
+
 pub fn classify_linux_display_backend(environ map[string]string, software_gl bool) string {
 	wayland := (environ['WAYLAND_DISPLAY'] or { '' }).trim_space()
 	x11 := (environ['DISPLAY'] or { '' }).trim_space()
@@ -630,6 +685,9 @@ pub fn classify_linux_display_backend(environ map[string]string, software_gl boo
 		return 'native_wayland'
 	}
 	if x11 != '' {
+		if (environ['XVNC_SERVER'] or { '' }) != '' || session == 'xvnc' {
+			return 'xvnc'
+		}
 		if session == 'wayland' || (environ['XWAYLAND'] or { '' }) != '' {
 			return 'xwayland'
 		}
@@ -643,19 +701,32 @@ pub fn classify_linux_display_backend(environ map[string]string, software_gl boo
 
 pub struct HeadlessWaylandSession {
 pub:
-	status         string
-	classification string
-	backend        string
-	compositor     string
-	socket_name    string
-	xdg_runtime    string
-	reason         string
+	status          string
+	classification  string
+	backend         string
+	compositor      string
+	compositor_name string
+	socket_name     string
+	xdg_runtime     string
+	env_overrides   map[string]string
+	reason          string
 mut:
-	proc           &os.Process = unsafe { nil }
+	proc            &os.Process = unsafe { nil }
+}
+
+fn find_wayland_socket(runtime_dir string) ?string {
+	entries := os.ls(runtime_dir) or { return none }
+	for name in entries {
+		if name.starts_with('wayland-') && !name.ends_with('.lock') {
+			return name
+		}
+	}
+	return none
 }
 
 // start_headless_wayland_session launches an isolated headless Wayland compositor
-// (currently weston --backend=headless --no-config) without touching user configs.
+// (weston --backend=headless or cage with WLR_BACKENDS=headless) without touching user configs
+// or leaking into the active desktop session.
 pub fn start_headless_wayland_session(work_dir string, requested string) HeadlessWaylandSession {
 	req := requested.trim_space().to_lower()
 	if req == '' || req == 'none' {
@@ -672,13 +743,20 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 			reason:         'headless Wayland compositors require Linux'
 		}
 	}
-	weston_bin := os.find_abs_path_of_executable('weston') or {
+	mut available := map[string]string{}
+	for name in ['weston', 'cage'] {
+		if p := os.find_abs_path_of_executable(name) {
+			available[name] = p
+		}
+	}
+	comp_name, comp_bin := select_headless_wayland_compositor(req, available) or {
 		return HeadlessWaylandSession{
 			status:         'unsupported'
 			classification: Classification.unsupported.code()
-			reason:         'weston binary not installed for headless Wayland'
+			reason:         err.msg()
 		}
 	}
+
 	runtime_dir := os.join_path(work_dir, 'wayland_runtime')
 	os.mkdir_all(runtime_dir) or {
 		return HeadlessWaylandSession{
@@ -688,15 +766,162 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 		}
 	}
 	os.chmod(runtime_dir, 0o700) or {}
-	sock_name := 'witty-bench-wayland-0'
-	sock_path := os.join_path(runtime_dir, sock_name)
 
-	mut p := os.new_process(weston_bin)
-	p.set_args(['--backend=headless', '--no-config', '--socket=${sock_name}'])
 	mut env := os.environ()
+	env.delete('WAYLAND_DISPLAY')
+	env.delete('DISPLAY')
 	env['XDG_RUNTIME_DIR'] = runtime_dir
-	env['WESTON_BACKEND'] = 'headless'
+
+	mut p := os.new_process(comp_bin)
+	mut env_overrides := map[string]string{}
+	env_overrides['XDG_RUNTIME_DIR'] = runtime_dir
+	expected_sock := 'witty-bench-wayland-0'
+	if comp_name == 'weston' {
+		p.set_args(['--backend=headless', '--no-config', '--socket=${expected_sock}'])
+		env['WESTON_BACKEND'] = 'headless'
+		env_overrides['WESTON_BACKEND'] = 'headless'
+	} else {
+		p.set_args(['--', 'sh', '-c', 'sleep 3600'])
+		env['WLR_BACKENDS'] = 'headless'
+		env['WLR_LIBINPUT_NO_DEVICES'] = '1'
+		env['LIBSEAT_BACKEND'] = 'noop'
+		env_overrides['WLR_BACKENDS'] = 'headless'
+		env_overrides['WLR_LIBINPUT_NO_DEVICES'] = '1'
+	}
 	p.set_environment(env)
+	p.set_redirect_stdio()
+	p.run()
+
+	mut sock_name := ''
+	sw := time.new_stopwatch()
+	for p.is_alive() && sw.elapsed().seconds() < 5.0 {
+		if comp_name == 'weston' {
+			if os.exists(os.join_path(runtime_dir, expected_sock)) {
+				sock_name = expected_sock
+				break
+			}
+		} else if found := find_wayland_socket(runtime_dir) {
+			sock_name = found
+			break
+		}
+		time.sleep(25 * time.millisecond)
+	}
+	if sock_name == '' || !p.is_alive() {
+		err_out := p.stderr_slurp()
+		if p.is_alive() {
+			p.signal_kill()
+		}
+		p.wait()
+		p.close()
+		return HeadlessWaylandSession{
+			status:          'unsupported'
+			classification:  Classification.unsupported.code()
+			compositor:      comp_bin
+			compositor_name: comp_name
+			reason:          '${comp_name} headless compositor failed to bind socket in ${runtime_dir}: ${err_out.trim_space()}'
+		}
+	}
+	env_overrides['WAYLAND_DISPLAY'] = sock_name
+	return HeadlessWaylandSession{
+		status:          'ok'
+		classification:  Classification.pass.code()
+		backend:         'headless_wayland'
+		compositor:      comp_bin
+		compositor_name: comp_name
+		socket_name:     sock_name
+		xdg_runtime:     runtime_dir
+		env_overrides:   env_overrides
+		proc:            p
+	}
+}
+
+pub fn (mut s HeadlessWaylandSession) stop() {
+	if s.proc != unsafe { nil } {
+		if s.proc.is_alive() {
+			s.proc.signal_term()
+			sw := time.new_stopwatch()
+			for s.proc.is_alive() && sw.elapsed().seconds() < 2.0 {
+				time.sleep(20 * time.millisecond)
+			}
+			if s.proc.is_alive() {
+				s.proc.signal_kill()
+			}
+			s.proc.wait()
+		}
+		s.proc.close()
+		s.proc = unsafe { nil }
+	}
+}
+
+pub struct XvncSession {
+pub:
+	status         string
+	classification string
+	backend        string
+	server_bin     string
+	display_name   string
+	reason         string
+mut:
+	proc           &os.Process = unsafe { nil }
+}
+
+pub fn find_free_x_display(start_num int, max_num int, sock_dir string, lock_dir string) ?int {
+	sdir := if sock_dir == '' { '/tmp/.X11-unix' } else { sock_dir }
+	ldir := if lock_dir == '' { '/tmp' } else { lock_dir }
+	for d := start_num; d <= max_num; d++ {
+		if !os.exists(os.join_path(sdir, 'X${d}')) && !os.exists(os.join_path(ldir, '.X${d}-lock')) {
+			return d
+		}
+	}
+	return none
+}
+
+// start_xvnc_session launches an isolated TigerVNC Xvnc server on an unused display
+// without authentication or listening TCP sockets and tears it down cleanly on stop().
+pub fn start_xvnc_session(requested string) XvncSession {
+	req := requested.trim_space().to_lower()
+	if req == '' || req == 'none' {
+		return XvncSession{
+			status:         'not_run'
+			classification: Classification.not_run.code()
+			reason:         'Xvnc session not requested'
+		}
+	}
+	if req !in ['xvnc', 'auto'] {
+		return XvncSession{
+			status:         'unsupported'
+			classification: Classification.unsupported.code()
+			reason:         'unsupported --x11-backend=${requested} (expected none|auto|xvnc)'
+		}
+	}
+	if host_platform_key() != 'linux' {
+		return XvncSession{
+			status:         'unsupported'
+			classification: Classification.unsupported.code()
+			reason:         'Xvnc headless sessions require Linux'
+		}
+	}
+	xvnc_bin := os.find_abs_path_of_executable('Xvnc') or {
+		return XvncSession{
+			status:         'unsupported'
+			classification: Classification.unsupported.code()
+			reason:         'Xvnc binary not installed on PATH'
+		}
+	}
+	disp_num := find_free_x_display(95, 199, '', '') or {
+		return XvncSession{
+			status:         'blocked'
+			classification: Classification.blocked.code()
+			server_bin:     xvnc_bin
+			reason:         'no free X11 display numbers available in range :95..:199'
+		}
+	}
+	disp_name := ':${disp_num}'
+	sock_path := '/tmp/.X11-unix/X${disp_num}'
+
+	mut p := os.new_process(xvnc_bin)
+	p.set_args([disp_name, '-geometry', '1920x1080', '-depth', '24', '-SecurityTypes', 'None',
+		'-nolisten', 'tcp'])
 	p.set_redirect_stdio()
 	p.run()
 
@@ -711,25 +936,29 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 		}
 		p.wait()
 		p.close()
-		return HeadlessWaylandSession{
+		return XvncSession{
 			status:         'unsupported'
 			classification: Classification.unsupported.code()
-			compositor:     weston_bin
-			reason:         'weston --backend=headless failed to bind ${sock_path}: ${err_out.trim_space()}'
+			server_bin:     xvnc_bin
+			display_name:   disp_name
+			reason:         'Xvnc failed to bind ${disp_path(sock_path)}: ${err_out.trim_space()}'
 		}
 	}
-	return HeadlessWaylandSession{
+	return XvncSession{
 		status:         'ok'
 		classification: Classification.pass.code()
-		backend:        'headless_wayland'
-		compositor:     weston_bin
-		socket_name:    sock_name
-		xdg_runtime:    runtime_dir
+		backend:        'xvnc'
+		server_bin:     xvnc_bin
+		display_name:   disp_name
 		proc:           p
 	}
 }
 
-pub fn (mut s HeadlessWaylandSession) stop() {
+fn disp_path(p string) string {
+	return p
+}
+
+pub fn (mut s XvncSession) stop() {
 	if s.proc != unsafe { nil } {
 		if s.proc.is_alive() {
 			s.proc.signal_term()
@@ -759,13 +988,17 @@ pub fn detect_display(p DetectDisplayParams) map[string]json2.Any {
 		wayland := (environ['WAYLAND_DISPLAY'] or { '' }).trim_space()
 		x11 := (environ['DISPLAY'] or { '' }).trim_space()
 		session := (environ['XDG_SESSION_TYPE'] or { '' }).trim_space()
-		xvfb := if _ := os.find_abs_path_of_executable('xvfb-run') { true } else { false }
+		x11_srv := probe_x11_servers(none)
+		xvfb := !((x11_srv['xvfb-run'] or { json2.Any(json2.Null{}) }) is json2.Null)
+		xvnc_path := x11_srv['Xvnc'] or { json2.Any(json2.Null{}) }
+		xvnc := !(xvnc_path is json2.Null)
 		libgl_sw := (environ['LIBGL_ALWAYS_SOFTWARE'] or { '' }).trim_space().to_lower()
 		gl_renderer := if x11 != '' { probe_gl_renderer(environ) } else { none }
 		gl_str := gl_renderer or { '' }
 		llvmpipe := gl_str.to_lower().contains('llvmpipe') || libgl_sw in ['1', 'true', 'yes']
 		backend := classify_linux_display_backend(environ, llvmpipe)
 		out['wayland_compositors'] = json2.Any(probe_headless_wayland_compositors())
+		out['x11_servers'] = json2.Any(x11_srv)
 		if wayland != '' {
 			out['available'] = json2.Any(true)
 			out['gui_window_available'] = json2.Any(true)
@@ -775,6 +1008,8 @@ pub fn detect_display(p DetectDisplayParams) map[string]json2.Any {
 			out['wayland_display'] = json2.Any(wayland)
 			out['xdg_session_type'] = if session != '' { json2.Any(session) } else { json2.Any(json2.Null{}) }
 			out['xvfb_run_available'] = json2.Any(xvfb)
+			out['xvnc_available'] = json2.Any(xvnc)
+			out['xvnc_path'] = xvnc_path
 			out['gl_renderer'] = opt_str_any(gl_renderer)
 			out['software_gl'] = json2.Any(llvmpipe)
 			return out
@@ -788,6 +1023,8 @@ pub fn detect_display(p DetectDisplayParams) map[string]json2.Any {
 			out['wayland_display'] = json2.Any(json2.Null{})
 			out['xdg_session_type'] = if session != '' { json2.Any(session) } else { json2.Any(json2.Null{}) }
 			out['xvfb_run_available'] = json2.Any(xvfb)
+			out['xvnc_available'] = json2.Any(xvnc)
+			out['xvnc_path'] = xvnc_path
 			out['gl_renderer'] = opt_str_any(gl_renderer)
 			out['software_gl'] = json2.Any(llvmpipe)
 			return out
@@ -800,6 +1037,8 @@ pub fn detect_display(p DetectDisplayParams) map[string]json2.Any {
 		out['wayland_display'] = json2.Any(json2.Null{})
 		out['xdg_session_type'] = if session != '' { json2.Any(session) } else { json2.Any(json2.Null{}) }
 		out['xvfb_run_available'] = json2.Any(xvfb)
+		out['xvnc_available'] = json2.Any(xvnc)
+		out['xvnc_path'] = xvnc_path
 		out['gl_renderer'] = json2.Any(json2.Null{})
 		out['software_gl'] = json2.Any(llvmpipe)
 		out['reason'] = json2.Any('neither DISPLAY nor WAYLAND_DISPLAY is set')

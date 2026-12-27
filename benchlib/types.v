@@ -6,7 +6,7 @@ pub const schema_version = '4.0.0'
 pub const posix_fadv_dontneed = 4
 pub const default_seed = u32(20260401)
 pub const default_order_seed = u32(20260401)
-pub const terminal_order = ['witty', 'ghostty', 'kitty', 'alacritty', 'wezterm', 'foot', 'footclient', 'xterm']
+pub const terminal_order = ['witty', 'ghostty', 'kitty', 'alacritty', 'wezterm', 'foot', 'footclient', 'xterm', 'rio', 'tmux']
 pub const default_scrollback_tiers = [1_000, 100_000, 1_000_000, 10_000_000]
 pub const default_window_sweep_counts = [1, 5, 10, 25]
 pub const architecture_categories = [
@@ -17,6 +17,7 @@ pub const architecture_categories = [
 	'x11',
 	'xwayland',
 	'xvfb',
+	'xvnc',
 	'software_rendered',
 	'headless_engine',
 	'embeddable_engine',
@@ -30,6 +31,7 @@ pub const display_backend_categories = [
 	'nested_wayland',
 	'xwayland',
 	'xvfb',
+	'xvnc',
 	'native_x11',
 	'native_macos',
 	'native_windows',
