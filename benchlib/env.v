@@ -963,6 +963,10 @@ pub fn start_headless_wayland_session_with_dirs(work_dir string, requested strin
 		env['WLR_BACKENDS'] = 'headless'
 		env['WLR_LIBINPUT_NO_DEVICES'] = '1'
 		env['LIBSEAT_BACKEND'] = 'noop'
+		if (env['WLR_RENDERER'] or { '' }) == ''
+			&& (!os.exists('/dev/dri/renderD128') || env['LIBGL_ALWAYS_SOFTWARE'] or { '' } in ['1', 'true', 'yes']) {
+			env['WLR_RENDERER'] = 'pixman'
+		}
 		env_overrides['WLR_BACKENDS'] = 'headless'
 		env_overrides['WLR_LIBINPUT_NO_DEVICES'] = '1'
 	}

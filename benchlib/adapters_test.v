@@ -173,6 +173,15 @@ fn test_scrollback_and_window_sweep_safety_gates() {
 	ok_1k, _ := check_scrollback_tier_safety(1_000, tight_env, tmp)
 	assert ok_1k
 
+	ci_16g_env := {
+		'ram_available_bytes': json2.Any(i64(16) * 1024 * 1024 * 1024)
+		'cgroup':              json2.Any(map[string]json2.Any{})
+	}
+	ok_1m_ci, _ := check_scrollback_tier_safety(1_000_000, ci_16g_env, tmp)
+	assert ok_1m_ci
+	ok_10m_ci, _ := check_scrollback_tier_safety(10_000_000, ci_16g_env, tmp)
+	assert !ok_10m_ci
+
 	ok_25w, reason_25w := check_window_sweep_safety(25, tight_env)
 	assert !ok_25w
 	assert (reason_25w or { '' }).contains('pids_max')

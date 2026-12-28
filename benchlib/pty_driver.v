@@ -28,11 +28,13 @@ $if !windows {
 $if windows {
 	#include <windows.h>
 	#include <conio.h>
+	#include <io.h>
 	fn C.GetStdHandle(nStdHandle u32) voidptr
 	fn C.GetConsoleMode(hConsoleHandle voidptr, lpMode &u32) bool
 	fn C.SetConsoleMode(hConsoleHandle voidptr, dwMode u32) bool
 	fn C._kbhit() int
 	fn C._getch() int
+	fn C._write(fd int, buf voidptr, count u32) int
 }
 
 struct RawTty {
@@ -140,7 +142,7 @@ fn (rt &RawTty) write_all(data []u8) ! {
 			if n <= 0 {
 				return error('short write 0 to stdout')
 			}
-			offset += n
+			offset += int(n)
 		}
 		return
 	} $else {

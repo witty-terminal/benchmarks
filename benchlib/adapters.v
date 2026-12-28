@@ -1514,7 +1514,9 @@ pub fn check_scrollback_tier_safety(lines int, env_info map[string]json2.Any, wo
 		effective_mem = cm
 	}
 
-	req_bytes := math.max(i64(64) * 1024 * 1024, i64(lines) * 400)
+	// Uncompressed live terminal grids typically retain ~2 KiB/line with cell attributes;
+	// keep 10M-line scrollback tiers safely gated to avoid OOM on 16 GiB CI VMs.
+	req_bytes := math.max(i64(64) * 1024 * 1024, i64(lines) * 2048)
 	if eff := effective_mem {
 		if eff < req_bytes {
 			eff_mib := round_places(f64(eff) / f64(1024 * 1024), 1)

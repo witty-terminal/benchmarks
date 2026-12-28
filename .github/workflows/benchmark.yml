@@ -40,6 +40,16 @@ on:
         required: false
         default: "20260401"
         type: string
+      scrollback_tiers:
+        description: "Comma-separated live-PTY scrollback line tiers"
+        required: false
+        default: "1000,100000,1000000"
+        type: string
+      window_sweep_counts:
+        description: "Comma-separated server/client window sweep counts"
+        required: false
+        default: "1,5,10,25"
+        type: string
   schedule:
     - cron: "0 6 * * 1"
   repository_dispatch:
@@ -87,7 +97,7 @@ jobs:
           sha=$(git -C witty rev-parse --short HEAD)
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Install build deps, Xvfb, Kitty, Alacritty, Foot, and XTerm
+      - name: Install build deps, Xvfb, Cage, tmux, Kitty, Alacritty, Foot, and XTerm
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
@@ -96,7 +106,7 @@ jobs:
             libxml2-dev libpng-dev zlib1g-dev libbz2-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libwayland-dev wayland-protocols \
             libegl-dev libgl-dev libgl1-mesa-dri mesa-utils fonts-dejavu-core \
-            dbus-daemon xvfb kitty alacritty foot xterm
+            dbus-daemon xvfb cage tmux kitty alacritty foot xterm
 
       - name: Install Ghostty 1.4.0 (ubuntu-26.04)
         run: |
@@ -162,6 +172,8 @@ jobs:
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
           ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
+          SCROLLBACK_TIERS: ${{ github.event.inputs.scrollback_tiers || '1000,100000,1000000' }}
+          WINDOW_SWEEP_COUNTS: ${{ github.event.inputs.window_sweep_counts || '1,5,10,25' }}
         run: |
           mkdir -p results
           xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" dbus-run-session -- \
@@ -173,6 +185,8 @@ jobs:
               --vt-warmup 1 \
               --payload-scale "$PAYLOAD_SCALE" \
               --order-seed "$ORDER_SEED" \
+              --scrollback-tiers "$SCROLLBACK_TIERS" \
+              --window-sweep-counts "$WINDOW_SWEEP_COUNTS" \
               --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
               --witty-prefix "$RUNNER_TEMP/witty" \
               --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
@@ -188,6 +202,66 @@ jobs:
               --csv-out results/linux.csv
           cat results/linux.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Run headless Wayland (cage) benchmarks (incl. foot & footclient)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          WLR_RENDERER: pixman
+          GSETTINGS_BACKEND: memory
+          WITTY_REPO: ${{ steps.target.outputs.witty_repo }}
+          WITTY_REF: ${{ steps.target.outputs.witty_ref }}
+          WITTY_COMMIT: ${{ steps.witty_meta.outputs.commit }}
+          RUNS: ${{ github.event.inputs.runs || '10' }}
+          VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
+          PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
+          ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
+          SCROLLBACK_TIERS: ${{ github.event.inputs.scrollback_tiers || '1000,100000,1000000' }}
+          WINDOW_SWEEP_COUNTS: ${{ github.event.inputs.window_sweep_counts || '1,5,10,25' }}
+        run: |
+          mkdir -p results
+          dbus-run-session -- \
+            v run benchmarks/terminal_bench.vsh \
+              --wayland-backend cage-headless \
+              --terminal witty --terminal ghostty --terminal kitty \
+              --terminal alacritty --terminal foot --terminal footclient --terminal tmux \
+              --runs "$RUNS" \
+              --cold-runs 1 \
+              --warmup 1 \
+              --vt-runs "$VT_RUNS" \
+              --vt-warmup 1 \
+              --payload-scale "$PAYLOAD_SCALE" \
+              --order-seed "$ORDER_SEED" \
+              --scrollback-tiers "$SCROLLBACK_TIERS" \
+              --window-sweep-counts "$WINDOW_SWEEP_COUNTS" \
+              --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
+              --witty-prefix "$RUNNER_TEMP/witty" \
+              --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
+              --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
+              --witty-repo-dir witty \
+              --witty-repo "$WITTY_REPO" \
+              --witty-ref "$WITTY_REF" \
+              --witty-commit "$WITTY_COMMIT" \
+              --build-flag "-Doptimize=ReleaseFast" \
+              --build-flag "-Dstrip=true" \
+              --output results/linux-wayland.json \
+              --md-out results/linux-wayland.md \
+              --csv-out results/linux-wayland.csv || echo "::warning::Headless Wayland cage lane exited non-zero"
+          if [[ -s results/linux-wayland.md ]]; then
+            cat results/linux-wayland.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run live AI agent workloads and 1-100 session scaling
+        run: |
+          mkdir -p results
+          v run benchmarks/agent_workloads.vsh \
+            --live \
+            --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
+            --iterations 5 \
+            --session-counts 1,5,25,50,100 \
+            --x11-backend xvfb \
+            --output results/agent-workloads.json \
+            --markdown results/agent-workloads.md
+          cat results/agent-workloads.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Linux benchmark artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -196,6 +270,9 @@ jobs:
             results/linux.json
             results/linux.md
             results/linux.csv
+            results/linux-wayland.*
+            results/agent-workloads.json
+            results/agent-workloads.md
           if-no-files-found: error
 
   macos:
@@ -310,6 +387,8 @@ jobs:
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
           ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
+          SCROLLBACK_TIERS: ${{ github.event.inputs.scrollback_tiers || '1000,100000,1000000' }}
+          WINDOW_SWEEP_COUNTS: ${{ github.event.inputs.window_sweep_counts || '1,5,10,25' }}
         run: |
           mkdir -p results
           v run benchmarks/terminal_bench.vsh \
@@ -320,6 +399,8 @@ jobs:
             --vt-warmup 1 \
             --payload-scale "$PAYLOAD_SCALE" \
             --order-seed "$ORDER_SEED" \
+            --scrollback-tiers "$SCROLLBACK_TIERS" \
+            --window-sweep-counts "$WINDOW_SWEEP_COUNTS" \
             --witty-bin "$RUNNER_TEMP/witty/Witty.app/Contents/MacOS/witty" \
             --witty-prefix "$RUNNER_TEMP/witty/Witty.app" \
             --witty-tarball "$RUNNER_TEMP/witty-macos-arm64.tar.gz" \
@@ -438,6 +519,8 @@ jobs:
           VT_RUNS: ${{ github.event.inputs.vt_runs || '5' }}
           PAYLOAD_SCALE: ${{ github.event.inputs.payload_scale || '1.0' }}
           ORDER_SEED: ${{ github.event.inputs.order_seed || '20260401' }}
+          SCROLLBACK_TIERS: ${{ github.event.inputs.scrollback_tiers || '1000,100000,1000000' }}
+          WINDOW_SWEEP_COUNTS: ${{ github.event.inputs.window_sweep_counts || '1,5,10,25' }}
         run: |
           mkdir -p results
           v run benchmarks/terminal_bench.vsh \
@@ -448,6 +531,8 @@ jobs:
             --vt-warmup 1 \
             --payload-scale "$PAYLOAD_SCALE" \
             --order-seed "$ORDER_SEED" \
+            --scrollback-tiers "$SCROLLBACK_TIERS" \
+            --window-sweep-counts "$WINDOW_SWEEP_COUNTS" \
             --witty-bin "$RUNNER_TEMP/witty/bin/witty.exe" \
             --witty-prefix "$RUNNER_TEMP/witty" \
             --witty-tarball "$RUNNER_TEMP/witty-windows-x86_64.zip" \
@@ -537,14 +622,16 @@ jobs:
             --output out/latest.json \
             --md-out out/BENCHMARKS.md \
             --csv-out out/latest.csv
+          for extra in agent-workloads.json agent-workloads.md linux-wayland.json linux-wayland.md linux-wayland.csv; do
+            if [[ -f "downloaded/$extra" ]]; then
+              cp "downloaded/$extra" "out/$extra"
+            fi
+          done
           cat out/BENCHMARKS.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload consolidated benchmark artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: consolidated-benchmark-results
-          path: |
-            out/latest.json
-            out/latest.csv
-            out/BENCHMARKS.md
+          path: out/
           if-no-files-found: error
