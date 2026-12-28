@@ -99,6 +99,7 @@ fn main() {
 	witty_repo_dir := fp.string('witty-repo-dir', 0, '', 'Path to witty git checkout')
 	witty_dirty_str := fp.string('witty-dirty', 0, 'auto', 'Git dirty override (auto|true|false)')
 	build_flags := fp.string_multi('build-flag', 0, 'Build flag metadata')
+	competitor_bin_dir := fp.string('competitor-bin-dir', 0, '', 'Optional directory of competitor binaries (resolved before PATH)')
 	ghostty_bin := fp.string('ghostty-bin', 0, '', 'Path to ghostty binary')
 	kitty_bin := fp.string('kitty-bin', 0, '', 'Path to kitty binary')
 	alacritty_bin := fp.string('alacritty-bin', 0, '', 'Path to alacritty binary')
@@ -123,6 +124,10 @@ fn main() {
 		exit(2)
 	}
 
+	if competitor_bin_dir != '' && !os.is_dir(competitor_bin_dir) {
+		eprintln('error: --competitor-bin-dir is not a directory: ${competitor_bin_dir}')
+		exit(2)
+	}
 	for tid in terminals {
 		if tid !in benchlib.terminal_order {
 			eprintln('error: invalid --terminal ${tid}; expected one of ${benchlib.terminal_order}')
@@ -177,6 +182,7 @@ fn main() {
 		witty_repo_dir:          witty_repo_dir
 		witty_git_dirty:         dirty_flag
 		build_flags:             build_flags
+		competitor_bin_dir:      competitor_bin_dir
 		ghostty_bin:             ghostty_bin
 		kitty_bin:               kitty_bin
 		alacritty_bin:           alacritty_bin
