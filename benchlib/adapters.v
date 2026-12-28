@@ -128,6 +128,7 @@ pub:
 	raw_binary_path       ?string
 	bundle_or_prefix_path ?string
 	tarball_path          ?string
+	competitor_bin_dir    ?string
 	version               ?string
 	skip_reason           ?string
 }
@@ -140,6 +141,17 @@ pub fn (a &TerminalAdapter) build_launch_env(config_path string) map[string]stri
 	mut env := map[string]string{}
 	if a.terminal_id == 'rio' && config_path != '' {
 		env['RIO_CONFIG_HOME'] = os.dir(config_path)
+	}
+	if cdir := a.competitor_bin_dir {
+		if a.terminal_id != 'witty' && cdir != '' {
+			sep := $if windows { ';' } $else { ':' }
+			cur_path := os.getenv('PATH')
+			if cur_path == '' {
+				env['PATH'] = cdir
+			} else if cur_path != cdir && !cur_path.starts_with('${cdir}${sep}') {
+				env['PATH'] = '${cdir}${sep}${cur_path}'
+			}
+		}
 	}
 	return env
 }
@@ -534,9 +546,17 @@ pub fn measure_linux_system_package(binary_path string, terminal_id string, raw_
 	return out
 }
 
-fn read_terminal_version(binary_path string) ?string {
+pub fn version_probe_args(terminal_id string) []string {
+	return match terminal_id {
+		'xterm' { ['-version'] }
+		'tmux' { ['-V'] }
+		else { ['--version'] }
+	}
+}
+
+fn read_terminal_version(binary_path string, terminal_id string) ?string {
 	mut p := os.new_process(binary_path)
-	p.set_args(['--version'])
+	p.set_args(version_probe_args(terminal_id))
 	p.set_redirect_stdio()
 	p.run()
 	out := p.stdout_slurp()
@@ -581,13 +601,14 @@ pub fn resolve_macos_wrapper(binary_path string, app_cands []string) string {
 @[params]
 pub struct DiscoverParams {
 pub:
-	explicit_bin    string
-	explicit_prefix string
-	tarball_path    string
-	platform_name   string
-	which_fn        ?fn (string) ?string
-	mac_cands_fn    ?fn (string, string) []string
-	win_cands_fn    ?fn (string) []string
+	explicit_bin       string
+	explicit_prefix    string
+	tarball_path       string
+	competitor_bin_dir string
+	platform_name      string
+	which_fn           ?fn (string) ?string
+	mac_cands_fn       ?fn (string, string) []string
+	win_cands_fn       ?fn (string) []string
 }
 
 pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
@@ -678,6 +699,22 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 			raw_path = env_val
 			resolved = os.real_path(env_val)
 		}
+		if resolved == none && terminal_id != 'witty' && p.competitor_bin_dir != '' &&
+			os.is_dir(p.competitor_bin_dir) {
+			lookup_names := if plat == 'windows' {
+				['${terminal_id}.exe', terminal_id]
+			} else {
+				[terminal_id]
+			}
+			for cand_name in lookup_names {
+				cand := os.join_path(p.competitor_bin_dir, cand_name)
+				if os.is_file(cand) && (plat == 'windows' || os.is_executable(cand)) {
+					raw_path = cand
+					resolved = os.real_path(cand)
+					break
+				}
+			}
+		}
 		if resolved == none && (plat == 'darwin' || plat == 'macos') {
 			for cand in app_cands {
 				if os.is_file(cand) && os.is_executable(cand) {
@@ -741,7 +778,13 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		final_bin = resolve_macos_wrapper(final_bin, app_cands)
 	}
 	bundle_or_prefix := infer_bundle_or_prefix(final_bin, p.explicit_prefix)
-	version := read_terminal_version(final_bin)
+	comp_dir_opt := if terminal_id != 'witty' && p.competitor_bin_dir != '' &&
+		os.is_dir(p.competitor_bin_dir) {
+		?string(os.real_path(p.competitor_bin_dir))
+	} else {
+		none
+	}
+	version := read_terminal_version(final_bin, terminal_id)
 	return TerminalAdapter{
 		terminal_id:           terminal_id
 		display_name:          display_name
@@ -749,6 +792,7 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		raw_binary_path:       raw_path
 		bundle_or_prefix_path: bundle_or_prefix
 		tarball_path:          tar_opt
+		competitor_bin_dir:    comp_dir_opt
 		version:               version
 		skip_reason:           none
 	}
@@ -2456,6 +2500,7 @@ pub:
 	witty_bench_bin           string
 	witty_repo_dir            string
 	witty_git_dirty           ?bool
+	competitor_bin_dir        string
 	ghostty_bin               string
 	kitty_bin                 string
 	alacritty_bin             string
@@ -2475,6 +2520,13 @@ pub:
 
 pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 	selected := if cfg.terminals.len > 0 { cfg.terminals.clone() } else { terminal_order.clone() }
+	mut comp_bin_dir := ''
+	if cfg.competitor_bin_dir != '' {
+		if !os.is_dir(cfg.competitor_bin_dir) {
+			return error('competitor-bin-dir is not a directory: ${cfg.competitor_bin_dir}')
+		}
+		comp_bin_dir = os.real_path(cfg.competitor_bin_dir)
+	}
 
 	mut sb_tiers_any := []json2.Any{cap: cfg.scrollback_tiers.len}
 	for t in cfg.scrollback_tiers {
@@ -2627,10 +2679,11 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 
 	for tid in selected {
 		ad := discover_terminal(tid,
-			explicit_bin:    explicit_bins[tid] or { '' }
-			explicit_prefix: if tid == 'witty' { cfg.witty_prefix } else { '' }
-			tarball_path:    if tid == 'witty' { cfg.witty_tarball } else { '' }
-			platform_name:   plat_key
+			explicit_bin:       explicit_bins[tid] or { '' }
+			explicit_prefix:    if tid == 'witty' { cfg.witty_prefix } else { '' }
+			tarball_path:       if tid == 'witty' { cfg.witty_tarball } else { '' }
+			competitor_bin_dir: comp_bin_dir
+			platform_name:      plat_key
 		)
 		adapters[tid] = ad
 		if ad.binary_path == none {
@@ -2739,7 +2792,11 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 	if 'footclient' in selected && 'footclient' !in terminal_results {
 		fc_ad := adapters['footclient']
 		foot_ad := adapters['foot'] or {
-			discover_terminal('foot', explicit_bin: cfg.foot_bin, platform_name: plat_key)
+			discover_terminal('foot',
+				explicit_bin:       cfg.foot_bin
+				competitor_bin_dir: comp_bin_dir
+				platform_name:      plat_key
+			)
 		}
 		fc_bin := fc_ad.binary_path or { '' }
 		ft_bin := foot_ad.binary_path or { '' }
@@ -3239,6 +3296,9 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 	metadata['payloads'] = json2.Any(payload_manifest)
 	metadata['sample_sizes'] = env_info['sample_sizes'] or { json2.Any(sample_sizes) }
 	metadata['experimental_design'] = json2.Any(exp_design)
+	if comp_bin_dir != '' {
+		metadata['competitor_bin_dir'] = json2.Any(comp_bin_dir)
+	}
 
 	mut root := map[string]json2.Any{}
 	root['schema_version'] = json2.Any(schema_version)

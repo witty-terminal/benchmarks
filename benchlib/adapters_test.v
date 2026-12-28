@@ -300,3 +300,92 @@ fn test_tmux_server_client_probe_and_isolation() {
 		assert !os.exists('/proc/${srv_pid}')
 	}
 }
+
+fn test_competitor_bin_dir_and_version_probes() {
+	assert version_probe_args('xterm') == ['-version']
+	assert version_probe_args('tmux') == ['-V']
+	assert version_probe_args('foot') == ['--version']
+	assert version_probe_args('witty') == ['--version']
+
+	tmp := os.join_path(os.temp_dir(), 'bench_comp_dir_${os.getpid()}')
+	comp_dir := os.join_path(tmp, 'comp_bin')
+	os.mkdir_all(comp_dir) or { assert false }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	fake_xterm := os.join_path(comp_dir, 'xterm')
+	os.write_file(fake_xterm, '#!/bin/sh\nif [ "$1" = "-version" ]; then echo "XTerm(415)"; exit 0; fi\necho "bad arg $1" >&2\nexit 1\n') or {
+		assert false
+	}
+	os.chmod(fake_xterm, 0o755) or { assert false }
+
+	fake_tmux := os.join_path(comp_dir, 'tmux')
+	os.write_file(fake_tmux, '#!/bin/sh\nif [ "$1" = "-V" ]; then echo "tmux 3.8a"; exit 0; fi\necho "unknown option" >&2\nexit 1\n') or {
+		assert false
+	}
+	os.chmod(fake_tmux, 0o755) or { assert false }
+
+	fake_wezterm := os.join_path(comp_dir, 'wezterm')
+	os.write_file(fake_wezterm, '#!/bin/sh\necho "wezterm 20240203"\n') or { assert false }
+	os.chmod(fake_wezterm, 0o755) or { assert false }
+
+	// A witty binary inside competitor_bin_dir must NOT override system/witty discovery
+	fake_witty := os.join_path(comp_dir, 'witty')
+	os.write_file(fake_witty, '#!/bin/sh\necho "fake-witty"\n') or { assert false }
+	os.chmod(fake_witty, 0o755) or { assert false }
+
+	old_path := os.getenv('PATH')
+	x_ad := discover_terminal('xterm', competitor_bin_dir: comp_dir, platform_name: 'linux')
+	assert (x_ad.binary_path or { '' }) == os.real_path(fake_xterm)
+	assert (x_ad.version or { '' }) == 'XTerm(415)'
+
+	t_ad := discover_terminal('tmux', competitor_bin_dir: comp_dir, platform_name: 'linux')
+	assert (t_ad.binary_path or { '' }) == os.real_path(fake_tmux)
+	assert (t_ad.version or { '' }) == 'tmux 3.8a'
+
+	wz_ad := discover_terminal('wezterm', competitor_bin_dir: comp_dir, platform_name: 'linux')
+	wz_env := wz_ad.build_launch_env('')
+	assert (wz_env['PATH'] or { '' }).starts_with(comp_dir)
+	assert os.getenv('PATH') == old_path
+
+	w_ad := discover_terminal('witty',
+		competitor_bin_dir: comp_dir
+		platform_name:      'linux'
+		which_fn:           fn (name string) ?string {
+			return none
+		}
+	)
+	assert w_ad.binary_path == none
+
+	// run_suite must reject missing competitor_bin_dir and propagate valid dir into metadata
+	if _ := run_suite(
+		terminals:          ['xterm']
+		probe_only:         true
+		competitor_bin_dir: os.join_path(tmp, 'does_not_exist')
+	) {
+		assert false, 'expected run_suite to fail on missing competitor_bin_dir'
+	}
+
+	rep := run_suite(
+		terminals:          ['xterm', 'tmux']
+		probe_only:         true
+		competitor_bin_dir: comp_dir
+		override_platform_key: 'linux'
+	) or {
+		assert false, err.msg()
+		return
+	}
+	assert os.getenv('PATH') == old_path
+	meta := (rep['metadata'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (meta['competitor_bin_dir'] or { json2.Any('') }).str() == os.real_path(comp_dir)
+	plats := (rep['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	lin := (plats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	terms := (lin['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert ((terms['xterm'] or { json2.Any(map[string]json2.Any{}) }).as_map()['version'] or {
+		json2.Any('')
+	}).str() == 'XTerm(415)'
+	assert ((terms['tmux'] or { json2.Any(map[string]json2.Any{}) }).as_map()['version'] or {
+		json2.Any('')
+	}).str() == 'tmux 3.8a'
+}
