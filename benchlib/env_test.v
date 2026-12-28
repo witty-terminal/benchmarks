@@ -350,4 +350,27 @@ fn test_display_isolation_env_helpers() {
 	disp_wl := detect_display(platform_name: 'linux', env: sim_wl)
 	assert (disp_wl['display_backend'] or { json2.Any('') }).str() == 'headless_wayland'
 	assert disp_wl['display'] or { json2.Any('x') } is json2.Null
+
+	// Case 3: extra_bin_dirs fallback & xvfb isolation
+	extra_dir := make_temp_dir('bench_extra_bins')
+	defer {
+		os.rmdir_all(extra_dir) or {}
+	}
+	fake_xvnc := os.join_path(extra_dir, 'Xvnc')
+	os.write_file(fake_xvnc, '#!/bin/sh\nexit 0\n') or { assert false }
+	os.chmod(fake_xvnc, 0o755) or { assert false }
+	found_xvnc := find_executable_with_fallback('Xvnc', [extra_dir]) or {
+		assert false
+		return
+	}
+	assert found_xvnc == os.real_path(fake_xvnc) || found_xvnc.ends_with('/Xvnc')
+
+	x_srv_extra := probe_x11_servers_in(none, [extra_dir])
+	assert !((x_srv_extra['Xvnc'] or { json2.Any(json2.Null{}) }) is json2.Null)
+
+	u_xvfb, s_xvfb := build_x11_wayland_isolation_env(false, map[string]string{}, true, ':96', 'xvfb')
+	assert 'WAYLAND_DISPLAY' in u_xvfb
+	assert (s_xvfb['DISPLAY'] or { '' }) == ':96'
+	assert (s_xvfb['XVFB_SERVER'] or { '' }) == '1'
+	assert (s_xvfb['XDG_SESSION_TYPE'] or { '' }) == 'xvfb'
 }

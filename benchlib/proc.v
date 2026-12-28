@@ -227,6 +227,8 @@ fn empty_proc_tree(status string, method string, reason string) map[string]json2
 	out['processes'] = json2.Any([]json2.Any{})
 	out['total_pss_kb'] = json2.Any(json2.Null{})
 	out['total_pss_mib'] = json2.Any(json2.Null{})
+	out['total_uss_kb'] = json2.Any(json2.Null{})
+	out['total_uss_mib'] = json2.Any(json2.Null{})
 	out['total_rss_kb'] = json2.Any(json2.Null{})
 	out['total_rss_mib'] = json2.Any(json2.Null{})
 	out['pss_complete'] = json2.Any(false)
@@ -264,6 +266,7 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 	tree_pids := descendant_pids(root_pid, children)
 	mut processes := []json2.Any{}
 	mut pss_values := []int{}
+	mut uss_values := []int{}
 	mut rss_values := []int{}
 	mut fallback_count := 0
 
@@ -271,6 +274,7 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 		info := proc_info[pid] or { continue }
 		pdir := os.join_path(pr, '${pid}')
 		mut pss_kb := ?int(none)
+		mut uss_kb := ?int(none)
 		mut rss_kb := ?int(none)
 		mut source := 'unavailable'
 		mut extra := map[string]int{}
@@ -282,8 +286,11 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 				if rval := rollup['rss_kb'] {
 					rss_kb = rval
 				}
+				if ('private_clean_kb' in rollup) || ('private_dirty_kb' in rollup) {
+					uss_kb = (rollup['private_clean_kb'] or { 0 }) + (rollup['private_dirty_kb'] or { 0 })
+				}
 				source = 'smaps_rollup'
-				for k in ['pss_anon_kb', 'pss_file_kb', 'pss_shmem_kb'] {
+				for k in ['pss_anon_kb', 'pss_file_kb', 'pss_shmem_kb', 'private_clean_kb', 'private_dirty_kb'] {
 					if v := rollup[k] {
 						extra[k] = v
 					}
@@ -307,6 +314,9 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 		if pval := pss_kb {
 			pss_values << pval
 		}
+		if uval := uss_kb {
+			uss_values << uval
+		}
 		if rval := rss_kb {
 			rss_values << rval
 		}
@@ -315,6 +325,7 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 		pe['ppid'] = json2.Any(info.ppid)
 		pe['comm'] = json2.Any(info.comm)
 		pe['pss_kb'] = opt_int_any(pss_kb)
+		pe['uss_kb'] = opt_int_any(uss_kb)
 		pe['rss_kb'] = opt_int_any(rss_kb)
 		pe['source'] = json2.Any(source)
 		for k, v in extra {
@@ -328,6 +339,7 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 	}
 
 	total_pss := if pss_values.len > 0 { ?int(sum_ints(pss_values)) } else { none }
+	total_uss := if uss_values.len > 0 { ?int(sum_ints(uss_values)) } else { none }
 	total_rss := if rss_values.len > 0 { ?int(sum_ints(rss_values)) } else { none }
 	pss_complete := pss_values.len == processes.len && fallback_count == 0
 	method := if pss_complete {
@@ -346,6 +358,12 @@ pub fn collect_linux_process_tree(root_pid int, proc_root string) map[string]jso
 	out['total_pss_kb'] = opt_int_any(total_pss)
 	out['total_pss_mib'] = if tp := total_pss {
 		json2.Any(round3(f64(tp) / 1024.0))
+	} else {
+		json2.Any(json2.Null{})
+	}
+	out['total_uss_kb'] = opt_int_any(total_uss)
+	out['total_uss_mib'] = if tu := total_uss {
+		json2.Any(round3(f64(tu) / 1024.0))
 	} else {
 		json2.Any(json2.Null{})
 	}

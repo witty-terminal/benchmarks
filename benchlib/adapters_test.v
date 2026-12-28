@@ -389,3 +389,92 @@ fn test_competitor_bin_dir_and_version_probes() {
 		json2.Any('')
 	}).str() == 'tmux 3.8a'
 }
+
+fn test_witty_server_client_mock_and_uss_breakdown() {
+	// 1. Verify split_tree_daemon_vs_children computes daemon vs children RSS/PSS/USS cleanly
+	fake_snap := {
+		'processes': json2.Any([
+			json2.Any({
+				'pid':    json2.Any(100)
+				'rss_kb': json2.Any(40000)
+				'pss_kb': json2.Any(30000)
+				'uss_kb': json2.Any(20000)
+			}),
+			json2.Any({
+				'pid':    json2.Any(101)
+				'rss_kb': json2.Any(4000)
+				'pss_kb': json2.Any(3000)
+				'uss_kb': json2.Any(2500)
+			}),
+		])
+	}
+	d_rss, d_pss, d_uss, c_rss, c_pss, c_uss := split_tree_daemon_vs_children(fake_snap, 100)
+	assert d_rss == 40000
+	assert (d_pss or { 0 }) == 30000
+	assert (d_uss or { 0 }) == 20000
+	assert c_rss == 4000
+	assert (c_pss or { 0 }) == 3000
+	assert (c_uss or { 0 }) == 2500
+
+	tmp := os.join_path(os.temp_dir(), 'bench_witty_srv_${os.getpid()}')
+	os.mkdir_all(tmp) or { assert false }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cfg := os.join_path(tmp, 'witty.cfg')
+	os.write_file(cfg, 'shell-integration = none\n') or { assert false }
+
+	// 2. Binary lacking --server returns UNSUPPORTED honestly
+	no_srv := os.join_path(tmp, 'witty_no_srv')
+	os.write_file(no_srv, '#!/bin/sh\necho "Witty 0.0.9"\n') or { assert false }
+	os.chmod(no_srv, 0o755) or { assert false }
+	unsup := measure_witty_server_client(no_srv, cfg, tmp, map[string]json2.Any{}, [1], 1, 5.0)
+	assert (unsup['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+
+	// 3. Mock binary supporting --server + +new-window executes server_cold_init, client windows, USS/PSS/RSS, and 1-window sweep
+	mock_srv := os.join_path(tmp, 'witty_srv')
+	script := r'#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "witty --server +new-window --headless --agent session --screenshot"
+  exit 0
+fi
+if [ "$1" = "--server" ]; then
+  cls="com.witty_terminal.witty"
+  for a in "$@"; do case "$a" in --class=*) cls="${a#--class=}";; esac; done
+  mkdir -p "$XDG_RUNTIME_DIR/witty"
+  sock="$XDG_RUNTIME_DIR/witty/$cls.sock"
+  : > "$sock"
+  trap "rm -f $sock; exit 0" TERM INT
+  while [ -e "$sock" ]; do sleep 0.05; done
+  exit 0
+fi
+if [ "$1" = "+new-window" ]; then
+  while [ $# -gt 0 ] && [ "$1" != "-e" ]; do shift; done
+  if [ "$1" = "-e" ]; then shift; fi
+  "$@" &
+  exit 0
+fi
+exit 0
+'
+	os.write_file(mock_srv, script) or { assert false }
+	os.chmod(mock_srv, 0o755) or { assert false }
+
+	env_info := {
+		'cgroup': json2.Any({
+			'pids_max':         json2.Any('512')
+			'memory_max_bytes': json2.Any(i64(6) * 1024 * 1024 * 1024)
+		})
+		'ram_available_bytes': json2.Any(i64(8) * 1024 * 1024 * 1024)
+	}
+	res := measure_witty_server_client(mock_srv, cfg, tmp, env_info, [1], 2, 10.0)
+	assert (res['classification'] or { json2.Any('') }).str() == 'PASS'
+	sc_first := (res['client_first_window'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (sc_first['n'] or { json2.Any(0) }).int() == 1
+	sc_sub := (res['client_subsequent_window'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (sc_sub['n'] or { json2.Any(0) }).int() == 2
+	tot_rss := (res['server_total_rss'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (tot_rss['total_rss_kb'] or { json2.Any(0) }).i64() > 0
+	if host_platform_key() == 'linux' {
+		assert !(tot_rss['total_uss_kb'] or { json2.Any(json2.Null{}) } is json2.Null)
+	}
+}

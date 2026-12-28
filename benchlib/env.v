@@ -600,15 +600,54 @@ pub struct DetectDisplayParams {
 pub:
 	env                 ?map[string]string
 	platform_name       string
+	extra_bin_dirs      []string
 	darwin_manager_fn   ?fn () ?string
 	darwin_displays_fn  ?fn () ?int
 	darwin_metal_fn     ?fn () ?string
 }
 
-pub fn probe_headless_wayland_compositors() map[string]json2.Any {
+pub fn find_executable_with_fallback(name string, extra_dirs []string) ?string {
+	if p := os.find_abs_path_of_executable(name) {
+		return p
+	}
+	for dir in extra_dirs {
+		d := dir.trim_space()
+		if d == '' || !os.is_dir(d) {
+			continue
+		}
+		cand := os.join_path(d, name)
+		if os.is_file(cand) && os.is_executable(cand) {
+			return os.real_path(cand)
+		}
+	}
+	return none
+}
+
+pub fn probe_headless_wayland_compositors_in(extra_dirs []string) map[string]json2.Any {
 	mut out := map[string]json2.Any{}
 	for name in ['weston', 'cage', 'sway', 'labwc'] {
-		if p := os.find_abs_path_of_executable(name) {
+		if p := find_executable_with_fallback(name, extra_dirs) {
+			out[name] = json2.Any(p)
+		} else {
+			out[name] = json2.Any(json2.Null{})
+		}
+	}
+	return out
+}
+
+pub fn probe_headless_wayland_compositors() map[string]json2.Any {
+	return probe_headless_wayland_compositors_in([])
+}
+
+pub fn probe_x11_servers_in(which_fn ?fn (string) ?string, extra_dirs []string) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	for name in ['xvfb-run', 'Xvfb', 'Xvnc'] {
+		found := if wf := which_fn {
+			wf(name)
+		} else {
+			find_executable_with_fallback(name, extra_dirs)
+		}
+		if p := found {
 			out[name] = json2.Any(p)
 		} else {
 			out[name] = json2.Any(json2.Null{})
@@ -618,20 +657,7 @@ pub fn probe_headless_wayland_compositors() map[string]json2.Any {
 }
 
 pub fn probe_x11_servers(which_fn ?fn (string) ?string) map[string]json2.Any {
-	mut out := map[string]json2.Any{}
-	for name in ['xvfb-run', 'Xvfb', 'Xvnc'] {
-		found := if wf := which_fn {
-			wf(name)
-		} else {
-			if p := os.find_abs_path_of_executable(name) { ?string(p) } else { ?string(none) }
-		}
-		if p := found {
-			out[name] = json2.Any(p)
-		} else {
-			out[name] = json2.Any(json2.Null{})
-		}
-	}
-	return out
+	return probe_x11_servers_in(which_fn, [])
 }
 
 pub fn select_headless_wayland_compositor(requested string, available map[string]string) !(string, string) {
@@ -829,24 +855,31 @@ pub fn terminate_process_group(mut p os.Process) {
 }
 
 pub fn build_display_isolation_env(wl_active bool, wl_overrides map[string]string, xvnc_active bool, xvnc_display string) ([]string, map[string]string) {
+	return build_x11_wayland_isolation_env(wl_active, wl_overrides, xvnc_active, xvnc_display,
+		'xvnc')
+}
+
+pub fn build_x11_wayland_isolation_env(wl_active bool, wl_overrides map[string]string, x11_active bool, x11_display string, x11_backend string) ([]string, map[string]string) {
 	mut unset_keys := []string{}
 	mut set_kv := map[string]string{}
-	if wl_active && !xvnc_active {
+	x11_kind := if x11_backend.trim_space().to_lower() == 'xvfb' { 'xvfb' } else { 'xvnc' }
+	x11_marker_key := if x11_kind == 'xvfb' { 'XVFB_SERVER' } else { 'XVNC_SERVER' }
+	if wl_active && !x11_active {
 		for k, v in wl_overrides {
 			set_kv[k] = v
 		}
 		unset_keys = ['DISPLAY', 'XAUTHORITY', 'XVNC_SERVER', 'XVFB_SERVER']
-	} else if xvnc_active && !wl_active {
-		set_kv['DISPLAY'] = xvnc_display
-		set_kv['XVNC_SERVER'] = '1'
-		set_kv['XDG_SESSION_TYPE'] = 'xvnc'
+	} else if x11_active && !wl_active {
+		set_kv['DISPLAY'] = x11_display
+		set_kv[x11_marker_key] = '1'
+		set_kv['XDG_SESSION_TYPE'] = x11_kind
 		unset_keys = ['WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'WESTON_BACKEND', 'WLR_BACKENDS']
-	} else if wl_active && xvnc_active {
+	} else if wl_active && x11_active {
 		for k, v in wl_overrides {
 			set_kv[k] = v
 		}
-		set_kv['DISPLAY'] = xvnc_display
-		set_kv['XVNC_SERVER'] = '1'
+		set_kv['DISPLAY'] = x11_display
+		set_kv[x11_marker_key] = '1'
 		unset_keys = ['WAYLAND_SOCKET']
 	}
 	return unset_keys, set_kv
@@ -866,6 +899,10 @@ fn find_wayland_socket(runtime_dir string) ?string {
 // (weston --backend=headless or cage with WLR_BACKENDS=headless) without touching user configs
 // or leaking into the active desktop session.
 pub fn start_headless_wayland_session(work_dir string, requested string) HeadlessWaylandSession {
+	return start_headless_wayland_session_with_dirs(work_dir, requested, [])
+}
+
+pub fn start_headless_wayland_session_with_dirs(work_dir string, requested string, extra_dirs []string) HeadlessWaylandSession {
 	req := requested.trim_space().to_lower()
 	if req == '' || req == 'none' {
 		return HeadlessWaylandSession{
@@ -883,7 +920,7 @@ pub fn start_headless_wayland_session(work_dir string, requested string) Headles
 	}
 	mut available := map[string]string{}
 	for name in ['weston', 'cage'] {
-		if p := os.find_abs_path_of_executable(name) {
+		if p := find_executable_with_fallback(name, extra_dirs) {
 			available[name] = p
 		}
 	}
@@ -1005,53 +1042,89 @@ pub fn find_free_x_display(start_num int, max_num int, sock_dir string, lock_dir
 	return none
 }
 
-// start_xvnc_session launches an isolated TigerVNC Xvnc server on an unused display
-// without authentication or listening TCP sockets and tears it down cleanly on stop().
+// start_xvnc_session launches an isolated TigerVNC Xvnc or Xvfb server on an unused display
+// without listening TCP sockets and tears it down cleanly on stop().
 pub fn start_xvnc_session(requested string) XvncSession {
+	return start_xvnc_session_with_dirs(requested, [])
+}
+
+pub fn start_xvnc_session_with_dirs(requested string, extra_dirs []string) XvncSession {
 	req := requested.trim_space().to_lower()
 	if req == '' || req == 'none' {
 		return XvncSession{
 			status:         'not_run'
 			classification: Classification.not_run.code()
-			reason:         'Xvnc session not requested'
+			reason:         'Xvnc/Xvfb session not requested'
 		}
 	}
-	if req !in ['xvnc', 'auto'] {
+	if req !in ['xvnc', 'xvfb', 'auto'] {
 		return XvncSession{
 			status:         'unsupported'
 			classification: Classification.unsupported.code()
-			reason:         'unsupported --x11-backend=${requested} (expected none|auto|xvnc)'
+			reason:         'unsupported --x11-backend=${requested} (expected none|auto|xvnc|xvfb)'
 		}
 	}
 	if host_platform_key() != 'linux' {
 		return XvncSession{
 			status:         'unsupported'
 			classification: Classification.unsupported.code()
-			reason:         'Xvnc headless sessions require Linux'
+			reason:         'Xvnc/Xvfb headless sessions require Linux'
 		}
 	}
-	xvnc_bin := os.find_abs_path_of_executable('Xvnc') or {
-		return XvncSession{
-			status:         'unsupported'
-			classification: Classification.unsupported.code()
-			reason:         'Xvnc binary not installed on PATH'
+	mut selected_kind := ''
+	mut srv_bin := ''
+	if req == 'xvfb' {
+		srv_bin = find_executable_with_fallback('Xvfb', extra_dirs) or {
+			return XvncSession{
+				status:         'unsupported'
+				classification: Classification.unsupported.code()
+				reason:         'Xvfb binary not installed on PATH or extra dirs'
+			}
+		}
+		selected_kind = 'xvfb'
+	} else if req == 'xvnc' {
+		srv_bin = find_executable_with_fallback('Xvnc', extra_dirs) or {
+			return XvncSession{
+				status:         'unsupported'
+				classification: Classification.unsupported.code()
+				reason:         'Xvnc binary not installed on PATH or extra dirs'
+			}
+		}
+		selected_kind = 'xvnc'
+	} else {
+		if vb := find_executable_with_fallback('Xvnc', extra_dirs) {
+			srv_bin = vb
+			selected_kind = 'xvnc'
+		} else if fb := find_executable_with_fallback('Xvfb', extra_dirs) {
+			srv_bin = fb
+			selected_kind = 'xvfb'
+		} else {
+			return XvncSession{
+				status:         'unsupported'
+				classification: Classification.unsupported.code()
+				reason:         'neither Xvnc nor Xvfb installed on PATH or extra dirs'
+			}
 		}
 	}
 	disp_num := find_free_x_display(95, 199, '', '') or {
 		return XvncSession{
 			status:         'blocked'
 			classification: Classification.blocked.code()
-			server_bin:     xvnc_bin
+			server_bin:     srv_bin
 			reason:         'no free X11 display numbers available in range :95..:199'
 		}
 	}
 	disp_name := ':${disp_num}'
 	sock_path := '/tmp/.X11-unix/X${disp_num}'
 
-	mut p := os.new_process(xvnc_bin)
+	mut p := os.new_process(srv_bin)
 	p.use_pgroup = true
-	p.set_args([disp_name, '-geometry', '1920x1080', '-depth', '24', '-SecurityTypes', 'None',
-		'-nolisten', 'tcp'])
+	if selected_kind == 'xvfb' {
+		p.set_args([disp_name, '-screen', '0', '1920x1080x24', '-nolisten', 'tcp'])
+	} else {
+		p.set_args([disp_name, '-geometry', '1920x1080', '-depth', '24', '-SecurityTypes', 'None',
+			'-nolisten', 'tcp'])
+	}
 	p.set_redirect_stdio()
 	mark_extra_fds_cloexec()
 	p.run()
@@ -1066,16 +1139,17 @@ pub fn start_xvnc_session(requested string) XvncSession {
 		return XvncSession{
 			status:         'unsupported'
 			classification: Classification.unsupported.code()
-			server_bin:     xvnc_bin
+			backend:        selected_kind
+			server_bin:     srv_bin
 			display_name:   disp_name
-			reason:         'Xvnc failed to bind ${disp_path(sock_path)}: ${err_out.trim_space()}'
+			reason:         '${selected_kind} failed to bind ${disp_path(sock_path)}: ${err_out.trim_space()}'
 		}
 	}
 	return XvncSession{
 		status:         'ok'
 		classification: Classification.pass.code()
-		backend:        'xvnc'
-		server_bin:     xvnc_bin
+		backend:        selected_kind
+		server_bin:     srv_bin
 		display_name:   disp_name
 		root_pid:       p.pid
 		proc:           p
@@ -1105,8 +1179,9 @@ pub fn detect_display(p DetectDisplayParams) map[string]json2.Any {
 		wayland := (environ['WAYLAND_DISPLAY'] or { '' }).trim_space()
 		x11 := (environ['DISPLAY'] or { '' }).trim_space()
 		session := (environ['XDG_SESSION_TYPE'] or { '' }).trim_space()
-		x11_srv := probe_x11_servers(none)
-		xvfb := !((x11_srv['xvfb-run'] or { json2.Any(json2.Null{}) }) is json2.Null)
+		x11_srv := probe_x11_servers_in(none, p.extra_bin_dirs)
+		xvfb := !((x11_srv['xvfb-run'] or { json2.Any(json2.Null{}) }) is json2.Null) ||
+			!((x11_srv['Xvfb'] or { json2.Any(json2.Null{}) }) is json2.Null)
 		xvnc_path := x11_srv['Xvnc'] or { json2.Any(json2.Null{}) }
 		xvnc := !(xvnc_path is json2.Null)
 		libgl_sw := (environ['LIBGL_ALWAYS_SOFTWARE'] or { '' }).trim_space().to_lower()
@@ -1114,7 +1189,7 @@ pub fn detect_display(p DetectDisplayParams) map[string]json2.Any {
 		gl_str := gl_renderer or { '' }
 		llvmpipe := gl_str.to_lower().contains('llvmpipe') || libgl_sw in ['1', 'true', 'yes']
 		backend := classify_linux_display_backend(environ, llvmpipe)
-		out['wayland_compositors'] = json2.Any(probe_headless_wayland_compositors())
+		out['wayland_compositors'] = json2.Any(probe_headless_wayland_compositors_in(p.extra_bin_dirs))
 		out['x11_servers'] = json2.Any(x11_srv)
 		if wayland != '' {
 			out['available'] = json2.Any(true)
@@ -1318,6 +1393,7 @@ pub:
 	build_flags     []string
 	sample_sizes    map[string]json2.Any
 	env             ?map[string]string
+	extra_bin_dirs  []string
 	witty_repo_dir  string
 	witty_commit    string
 	witty_git_dirty ?bool
@@ -1369,7 +1445,7 @@ pub fn utc_iso_now() string {
 pub fn collect_environment(p EnvParams) map[string]json2.Any {
 	ram_bytes := read_total_ram_bytes()
 	avail_bytes := read_available_ram_bytes()
-	display := detect_display(env: p.env)
+	display := detect_display(env: p.env, extra_bin_dirs: p.extra_bin_dirs)
 	cgroup := collect_cgroup_info(ram_total_bytes: ram_bytes)
 	vcs := collect_build_and_vcs_metadata(p)
 	u := os.uname()
