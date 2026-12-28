@@ -24,6 +24,7 @@ fn main() {
 	fp.skip_executable()
 
 	linux_path := fp.string('linux', 0, '', 'Linux terminal_bench JSON path')
+	linux_wayland_path := fp.string('linux-wayland', 0, '', 'Optional Linux Wayland terminal_bench JSON path')
 	macos_path := fp.string('macos', 0, '', 'macOS terminal_bench JSON path')
 	windows_path := fp.string('windows', 0, '', 'Windows terminal_bench JSON path')
 	baseline_path := fp.string('baseline', 0, '', 'Optional baseline JSON path')
@@ -69,10 +70,18 @@ fn main() {
 	}
 
 	mut report := map[string]json2.Any{}
-	if linux_path != '' || macos_path != '' || windows_path != '' {
+	if linux_path != '' || linux_wayland_path != '' || macos_path != '' || windows_path != '' {
 		lr := if linux_path != '' && os.is_file(linux_path) {
 			?map[string]json2.Any(load_json_map(linux_path) or {
 				eprintln('error loading ${linux_path}: ${err}')
+				exit(1)
+			})
+		} else {
+			none
+		}
+		lwr := if linux_wayland_path != '' && os.is_file(linux_wayland_path) {
+			?map[string]json2.Any(load_json_map(linux_wayland_path) or {
+				eprintln('error loading ${linux_wayland_path}: ${err}')
 				exit(1)
 			})
 		} else {
@@ -102,7 +111,7 @@ fn main() {
 		} else {
 			none
 		}
-		report = benchlib.merge_platform_reports(lr, mr, wr, br, allow_throttled) or {
+		report = benchlib.merge_platform_reports_with_wayland(lr, lwr, mr, wr, br, allow_throttled) or {
 			eprintln('error merging reports: ${err}')
 			exit(1)
 		}

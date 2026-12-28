@@ -23,6 +23,7 @@ $if macos {
 }
 
 $if windows {
+	#flag windows -luser32
 	#include <windows.h>
 	struct C.MEMORYSTATUSEX {
 	mut:

@@ -37,6 +37,7 @@ $if macos {
 }
 
 $if windows {
+	#flag windows -lpsapi
 	#include <windows.h>
 	#include <tlhelp32.h>
 	#include <psapi.h>
@@ -45,7 +46,7 @@ $if windows {
 		dwSize              u32
 		cntUsage            u32
 		th32ProcessID       u32
-		th32DefaultHeapID   usize
+		th32DefaultHeapID   uint
 		th32ModuleID        u32
 		cntThreads          u32
 		th32ParentProcessID u32
@@ -57,15 +58,15 @@ $if windows {
 	mut:
 		cb                         u32
 		PageFaultCount             u32
-		PeakWorkingSetSize         usize
-		WorkingSetSize             usize
-		QuotaPeakPagedPoolUsage    usize
-		QuotaPagedPoolUsage        usize
-		QuotaPeakNonPagedPoolUsage usize
-		QuotaNonPagedPoolUsage     usize
-		PagefileUsage              usize
-		PeakPagefileUsage          usize
-		PrivateUsage               usize
+		PeakWorkingSetSize         uint
+		WorkingSetSize             uint
+		QuotaPeakPagedPoolUsage    uint
+		QuotaPagedPoolUsage        uint
+		QuotaPeakNonPagedPoolUsage uint
+		QuotaNonPagedPoolUsage     uint
+		PagefileUsage              uint
+		PeakPagefileUsage          uint
+		PrivateUsage               uint
 	}
 	struct C.FILETIME {
 	mut:

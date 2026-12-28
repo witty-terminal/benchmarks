@@ -617,6 +617,7 @@ jobs:
           mkdir -p out
           v run benchmarks/generate_report.vsh \
             --linux downloaded/linux.json \
+            --linux-wayland downloaded/linux-wayland.json \
             --macos downloaded/macos.json \
             --windows downloaded/windows.json \
             --output out/latest.json \

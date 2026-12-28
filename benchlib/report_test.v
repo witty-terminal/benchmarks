@@ -220,3 +220,70 @@ fn test_existing_results_latest_json_validates_cleanly() {
 		}
 	}
 }
+
+fn test_merge_platform_reports_with_wayland_hydrates_foot_and_footclient() {
+	// Simulate Xvfb Linux report where foot and footclient are UNSUPPORTED due to missing WAYLAND_DISPLAY
+	mut x11_lin := make_mock_v4_platform_report('linux', 0.0)
+	mut x11_plats := (x11_lin['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut x11_p := (x11_plats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut x11_terms := (x11_p['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	for tid in ['foot', 'footclient'] {
+		x11_terms[tid] = json2.Any({
+			'id':             json2.Any(tid)
+			'name':           json2.Any(tid)
+			'status':         json2.Any('unsupported')
+			'classification': json2.Any('UNSUPPORTED')
+			'skip_reason':    json2.Any('${tid} requires WAYLAND_DISPLAY')
+		})
+	}
+	x11_p['terminals'] = json2.Any(x11_terms)
+	x11_plats['linux'] = json2.Any(x11_p)
+	x11_lin['platforms'] = json2.Any(x11_plats)
+
+	// Simulate headless Wayland (cage) report where foot and footclient succeeded
+	mut wl_lin := make_mock_v4_platform_report('linux', -2.0)
+	mut wl_plats := (wl_lin['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut wl_p := (wl_plats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut wl_env := (wl_p['environment'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	wl_env['display'] = json2.Any({
+		'display_backend': json2.Any('headless_wayland')
+		'software_gl':     json2.Any(true)
+	})
+	wl_p['environment'] = json2.Any(wl_env)
+	mut wl_terms := (wl_p['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut foot_e := (wl_terms['foot'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	foot_e['architecture_category'] = json2.Any('headless_wayland')
+	wl_terms['foot'] = json2.Any(foot_e)
+	wl_p['terminals'] = json2.Any(wl_terms)
+	wl_plats['linux'] = json2.Any(wl_p)
+	wl_lin['platforms'] = json2.Any(wl_plats)
+
+	merged := merge_platform_reports_with_wayland(x11_lin, wl_lin, none, none, none, false) or {
+		assert false, err.msg()
+		return
+	}
+	validate_schema_v4(merged) or {
+		assert false, err.msg()
+		return
+	}
+	mplats := (merged['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mlin := (mplats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mterms := (mlin['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+
+	// witty/xterm stay from Xvfb report (base_ms=18.0), while foot/footclient hydrate from Wayland
+	m_witty := (mterms['witty'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert ((m_witty['startup_warm'] or { json2.Any(map[string]json2.Any{}) }).as_map()['median_ms'] or {
+		json2.Any(0.0)
+	}).f64() == 18.5
+
+	m_foot := (mterms['foot'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (m_foot['classification'] or { json2.Any('') }).str() == 'PASS'
+	assert (m_foot['display_backend'] or { json2.Any('') }).str() == 'headless_wayland'
+	assert (m_foot['architecture_category'] or { json2.Any('') }).str() == 'headless_wayland'
+
+	m_fc := (mterms['footclient'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	assert (m_fc['classification'] or { json2.Any('') }).str() == 'PASS'
+	assert (m_fc['display_backend'] or { json2.Any('') }).str() == 'headless_wayland'
+	assert (m_fc['architecture_category'] or { json2.Any('') }).str() == 'server_client'
+	assert !(m_fc['server_client'] or { json2.Any(json2.Null{}) } is json2.Null)
+}

@@ -328,9 +328,17 @@ pub fn compare_reports(baseline map[string]json2.Any, candidate map[string]json2
 }
 
 pub fn merge_platform_reports(linux_report ?map[string]json2.Any, macos_report ?map[string]json2.Any, windows_report ?map[string]json2.Any, baseline_report ?map[string]json2.Any, allow_throttled bool) !map[string]json2.Any {
+	return merge_platform_reports_with_wayland(linux_report, none, macos_report, windows_report,
+		baseline_report, allow_throttled)
+}
+
+pub fn merge_platform_reports_with_wayland(linux_report ?map[string]json2.Any, linux_wayland_report ?map[string]json2.Any, macos_report ?map[string]json2.Any, windows_report ?map[string]json2.Any, baseline_report ?map[string]json2.Any, allow_throttled bool) !map[string]json2.Any {
 	mut provided := []map[string]json2.Any{}
 	if lr := linux_report {
 		provided << lr
+	}
+	if lwr := linux_wayland_report {
+		provided << lwr
 	}
 	if mr := macos_report {
 		provided << mr
@@ -339,7 +347,7 @@ pub fn merge_platform_reports(linux_report ?map[string]json2.Any, macos_report ?
 		provided << wr
 	}
 	if provided.len == 0 {
-		return error('at least one of linux_report, macos_report, or windows_report is required')
+		return error('at least one of linux_report, linux_wayland_report, macos_report, or windows_report is required')
 	}
 
 	primary_meta := (provided[0]['metadata'] or { json2.Any(map[string]json2.Any{}) }).as_map()
@@ -360,9 +368,58 @@ pub fn merge_platform_reports(linux_report ?map[string]json2.Any, macos_report ?
 	}
 
 	mut plats := map[string]json2.Any{}
-	plats['linux'] = pick_platform(linux_report, 'linux', 'Linux')
+	effective_linux := if lr := linux_report {
+		?map[string]json2.Any(lr)
+	} else {
+		linux_wayland_report
+	}
+	plats['linux'] = pick_platform(effective_linux, 'linux', 'Linux')
 	plats['macos'] = pick_platform(macos_report, 'macos', 'macOS')
 	plats['windows'] = pick_platform(windows_report, 'windows', 'Windows')
+
+	mut hydrated_wayland := false
+	if linux_report != none {
+		if lwr := linux_wayland_report {
+			lw_plats := (lwr['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+			if lw_lin_any := lw_plats['linux'] {
+				lw_lin := lw_lin_any.as_map()
+				lw_env := (lw_lin['environment'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+				lw_disp := (lw_env['display'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+				lw_backend := (lw_disp['display_backend'] or { json2.Any('headless_wayland') }).str()
+				lw_terms := (lw_lin['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+
+				mut lin_map := (plats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map().clone()
+				mut lin_terms := (lin_map['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map().clone()
+
+				for tid in ['foot', 'footclient'] {
+					if lw_entry_any := lw_terms[tid] {
+						cur_ok := if cur_any := lin_terms[tid] {
+							(cur_any.as_map()['status'] or { json2.Any('') }).str() == 'ok'
+						} else {
+							false
+						}
+						if !cur_ok {
+							mut hydrated := lw_entry_any.as_map().clone()
+							if (hydrated['display_backend'] or { json2.Any('') }).str() == '' {
+								hydrated['display_backend'] = json2.Any(if lw_backend != '' {
+									lw_backend
+								} else {
+									'headless_wayland'
+								})
+							}
+							lin_terms[tid] = json2.Any(hydrated)
+							hydrated_wayland = true
+						}
+					}
+				}
+				if hydrated_wayland {
+					lin_map['terminals'] = json2.Any(lin_terms)
+					lin_map['wayland_environment'] = json2.Any(lw_env)
+					plats['linux'] = json2.Any(lin_map)
+				}
+			}
+		}
+	}
 
 	mut caveats := []json2.Any{}
 	mut seen := map[string]bool{}
@@ -373,6 +430,13 @@ pub fn merge_platform_reports(linux_report ?map[string]json2.Any, macos_report ?
 				seen[cs] = true
 				caveats << c_any
 			}
+		}
+	}
+	if hydrated_wayland {
+		wl_note := 'Linux Foot (foot) and Foot Client (foot --server + footclient) measurements were hydrated from the isolated headless Wayland lane into platforms.linux.terminals.'
+		if !seen[wl_note] {
+			seen[wl_note] = true
+			caveats << json2.Any(wl_note)
 		}
 	}
 	cross_os := 'Linux, macOS, and Windows results are reported in strictly separate OS sections and are never averaged.'
