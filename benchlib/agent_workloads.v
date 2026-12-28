@@ -46,12 +46,18 @@ pub:
 
 pub struct AgentWorkloadConfig {
 pub:
-	fixtures_dir    string
-	witty_bin       ?string
-	viewport_width  int = 960
-	viewport_height int = 640
-	output_path     ?string
-	md_output_path  ?string
+	fixtures_dir       string
+	witty_bin          ?string
+	competitor_bin_dir string
+	live               bool
+	iterations         int   = 3
+	session_counts     []int = [1, 5, 10, 25, 50, 100]
+	x11_backend        string = 'auto'
+	viewport_width     int = 960
+	viewport_height    int = 640
+	output_path        ?string
+	md_output_path     ?string
+	override_env       ?map[string]json2.Any
 }
 
 pub struct AgentModeCapability {
@@ -159,9 +165,13 @@ pub fn probe_witty_agent_capabilities(witty_bin ?string) map[string]json2.Any {
 	has_headless := help_text.contains('--headless')
 	has_agent := help_text.contains('--agent')
 	has_session := help_text.contains('session')
+	has_screen := help_text.contains('screen')
+	has_screenshot := help_text.contains('--screenshot') || help_text.contains('screenshot')
 	m['supports_headless'] = json2.Any(has_headless)
 	m['supports_agent_flag'] = json2.Any(has_agent)
 	m['supports_session_cmd'] = json2.Any(has_session)
+	m['supports_screen_cmd'] = json2.Any(has_screen)
+	m['supports_screenshot'] = json2.Any(has_screenshot)
 	if !has_headless && !has_agent && !has_session {
 		m['status'] = json2.Any('unsupported')
 		m['classification'] = json2.Any(Classification.unsupported.code())
@@ -169,7 +179,7 @@ pub fn probe_witty_agent_capabilities(witty_bin ?string) map[string]json2.Any {
 	} else {
 		m['status'] = json2.Any('not_run')
 		m['classification'] = json2.Any(Classification.not_run.code())
-		m['reason'] = json2.Any('live witty agent harness requires explicit opt-in Wave-3 runner execution')
+		m['reason'] = json2.Any('live witty agent harness requires explicit --live runner execution')
 	}
 	return m
 }
@@ -238,9 +248,24 @@ fn make_mode_measurement(mode string, text_payload string, est_img_tokens int, t
 
 pub fn evaluate_agent_workloads(cfg AgentWorkloadConfig) !map[string]json2.Any {
 	fixtures := load_agent_fixtures(cfg.fixtures_dir)!
-	env_info := collect_environment(EnvParams{})
-	witty_probe := probe_witty_agent_capabilities(cfg.witty_bin)
-	live_status := (witty_probe['classification'] or { json2.Any('NOT_RUN') }).str()
+	env_info := if oe := cfg.override_env {
+		oe.clone()
+	} else {
+		collect_environment(
+			extra_bin_dirs: if cfg.competitor_bin_dir != '' {
+				[cfg.competitor_bin_dir]
+			} else {
+				[]string{}
+			}
+		)
+	}
+	mut witty_probe := probe_witty_agent_capabilities(cfg.witty_bin)
+	mut live_status := (witty_probe['classification'] or { json2.Any('NOT_RUN') }).str()
+	mut live_exec := map[string]json2.Any{}
+	if cfg.live {
+		live_exec = run_live_agent_workloads(cfg, fixtures, env_info, mut witty_probe)
+		live_status = (witty_probe['classification'] or { json2.Any(live_status) }).str()
+	}
 	est_img_tokens, tiles := estimate_vision_tile_tokens(cfg.viewport_width, cfg.viewport_height)
 
 	mut workloads_map := map[string]json2.Any{}
@@ -379,9 +404,946 @@ pub fn evaluate_agent_workloads(cfg AgentWorkloadConfig) !map[string]json2.Any {
 	root['environment'] = json2.Any(env_info)
 	root['token_methodology'] = json2.Any(token_method)
 	root['witty_agent_probe'] = json2.Any(witty_probe)
+	if cfg.live {
+		root['live_execution'] = json2.Any(live_exec)
+	}
 	root['workloads'] = json2.Any(workloads_map)
 	root['mode_summaries'] = json2.Any(mode_summaries)
 	return root
+}
+
+pub fn check_headless_session_sweep_safety(session_count int, env_info map[string]json2.Any) (bool, ?string) {
+	if session_count <= 0 {
+		return false, 'session_count must be positive'
+	}
+	cg := (env_info['cgroup'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	if pmax_any := cg['pids_max'] {
+		pmax_str := pmax_any.str().trim_space()
+		if pmax_str != '' && pmax_str != 'max' && is_all_digits(pmax_str) {
+			pmax := pmax_str.i64()
+			// Each headless PTY session takes ~2 PIDs (session proc + child shell) + 32 headroom
+			needed_pids := i64(session_count) * 2 + 32
+			if pmax < needed_pids {
+				return false, 'cgroup pids_max (${pmax}) insufficient for ${session_count}-session headless sweep (needs >= ${needed_pids})'
+			}
+		}
+	}
+	mut ram_avail := ?i64(none)
+	if v := env_info['ram_available_bytes'] {
+		if !(v is json2.Null) {
+			ram_avail = v.i64()
+		}
+	}
+	if ram_avail == none {
+		if v := env_info['ram_total_bytes'] {
+			if !(v is json2.Null) {
+				ram_avail = v.i64()
+			}
+		}
+	}
+	mut cg_max := ?i64(none)
+	if v := cg['memory_max_bytes'] {
+		if !(v is json2.Null) {
+			cg_max = v.i64()
+		}
+	}
+	mut eff := ?i64(none)
+	if ra := ram_avail {
+		if cm := cg_max {
+			eff = if ra < cm { ra } else { cm }
+		} else {
+			eff = ra
+		}
+	} else if cm := cg_max {
+		eff = cm
+	}
+	// Realistic ~3 MiB headless session budget + 64 MiB headroom
+	req_bytes := i64(session_count) * i64(3) * 1024 * 1024 + i64(64) * 1024 * 1024
+	if e := eff {
+		if e < req_bytes {
+			return false, 'effective memory (${round3(f64(e) / f64(1024 * 1024))} MiB) insufficient for ${session_count}-session headless sweep'
+		}
+	}
+	return true, none
+}
+
+struct LiveCmdResult {
+	exit_code  int
+	stdout     string
+	stderr     string
+	elapsed_ms f64
+	timed_out  bool
+}
+
+fn run_live_cmd_timeout(argv []string, env_override ?map[string]string, timeout_sec f64) LiveCmdResult {
+	if argv.len == 0 {
+		return LiveCmdResult{
+			exit_code: 127
+			stderr:    'empty argv'
+		}
+	}
+	exe := if os.is_file(argv[0]) {
+		argv[0]
+	} else {
+		os.find_abs_path_of_executable(argv[0]) or {
+			return LiveCmdResult{
+				exit_code: 127
+				stderr:    'executable not found: ${argv[0]}'
+			}
+		}
+	}
+	t0 := monotonic_now_ns()
+	mut p := os.new_process(exe)
+	p.use_pgroup = true
+	if argv.len > 1 {
+		p.set_args(argv[1..])
+	}
+	if eo := env_override {
+		p.set_environment(eo)
+	}
+	p.set_redirect_stdio()
+	mark_extra_fds_cloexec()
+	p.run()
+	sw := time.new_stopwatch()
+	mut timed_out := false
+	for p.is_alive() {
+		if sw.elapsed().seconds() >= timeout_sec {
+			timed_out = true
+			break
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	if timed_out {
+		terminate_process_group(mut p)
+		return LiveCmdResult{
+			exit_code:  124
+			stderr:     'timed out after ${timeout_sec}s'
+			elapsed_ms: round3(f64(monotonic_now_ns() - t0) / 1e6)
+			timed_out:  true
+		}
+	}
+	out_s := p.stdout_slurp()
+	err_s := p.stderr_slurp()
+	p.wait()
+	rc := p.code
+	p.close()
+	return LiveCmdResult{
+		exit_code:  rc
+		stdout:     out_s
+		stderr:     err_s
+		elapsed_ms: round3(f64(monotonic_now_ns() - t0) / 1e6)
+		timed_out:  false
+	}
+}
+
+fn write_live_payload_script(dir string, fx AgentFixture) !string {
+	raw_file := os.join_path(dir, 'payload_${fx.id}.bin')
+	script_file := os.join_path(dir, 'run_${fx.id}.sh')
+	mut raw_txt := fx.raw_pty_chunks.join('')
+	if raw_txt == '' {
+		raw_txt = fx.plain_snapshot_lines.join('\n') + '\n'
+	}
+	os.write_file(raw_file, raw_txt)!
+	mut body := '#!/bin/sh\ncat ${shell_quote_arg(raw_file)}\n'
+	if fx.interactive {
+		body += 'sleep 2\n'
+	}
+	os.write_file(script_file, body)!
+	os.chmod(script_file, 0o755)!
+	return script_file
+}
+
+fn measure_live_bash_lane(bash_bin ?string, fixtures []AgentFixture, scripts map[string]string, iterations int) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	bin := bash_bin or {
+		out['status'] = json2.Any('skipped')
+		out['classification'] = json2.Any(Classification.skipped.code())
+		out['skip_reason'] = json2.Any('bash binary not found')
+		return out
+	}
+	out['binary'] = json2.Any(bin)
+	mut per_workload := map[string]json2.Any{}
+	mut total_tokens := 0
+	mut total_bytes := 0
+	mut total_ms := []f64{}
+	mut measured_n := 0
+
+	for fx in fixtures {
+		if fx.interactive {
+			mut entry := map[string]json2.Any{}
+			entry['status'] = json2.Any('unsupported')
+			entry['classification'] = json2.Any(Classification.unsupported.code())
+			entry['skip_reason'] = json2.Any('interactive TUI/prompt workload cannot be driven via non-PTY direct shell')
+			per_workload[fx.id] = json2.Any(entry)
+			continue
+		}
+		sc := scripts[fx.id] or { continue }
+		mut lat := []f64{}
+		mut last_out := ''
+		mut err_msg := ''
+		for _ in 0 .. (if iterations > 0 { iterations } else { 1 }) {
+			res := run_live_cmd_timeout([bin, sc], none, 15.0)
+			if res.timed_out || res.exit_code != 0 {
+				err_msg = 'bash failed rc=${res.exit_code}: ${res.stderr.trim_space()}'
+				break
+			}
+			lat << res.elapsed_ms
+			total_ms << res.elapsed_ms
+			last_out = res.stdout
+		}
+		if err_msg != '' {
+			mut entry := map[string]json2.Any{}
+			entry['status'] = json2.Any('failed')
+			entry['classification'] = json2.Any(Classification.fail.code())
+			entry['skip_reason'] = json2.Any(err_msg)
+			per_workload[fx.id] = json2.Any(entry)
+			continue
+		}
+		toks := count_measured_text_tokens(last_out)
+		total_tokens += toks
+		total_bytes += last_out.len
+		measured_n++
+		mut entry := map[string]json2.Any{}
+		entry['status'] = json2.Any('ok')
+		entry['classification'] = json2.Any(Classification.pass.code())
+		entry['mode'] = json2.Any('D_direct_shell')
+		entry['latency_ms'] = summarize_ms(lat).to_any()
+		entry['measured_bytes'] = json2.Any(last_out.len)
+		entry['measured_bpe_tokens'] = json2.Any(toks)
+		entry['is_estimated'] = json2.Any(false)
+		per_workload[fx.id] = json2.Any(entry)
+	}
+	out['status'] = json2.Any(if measured_n > 0 { 'ok' } else { 'failed' })
+	out['classification'] = json2.Any(if measured_n > 0 {
+		Classification.pass.code()
+	} else {
+		Classification.fail.code()
+	})
+	out['workloads_measured'] = json2.Any(measured_n)
+	out['total_measured_bytes'] = json2.Any(total_bytes)
+	out['total_measured_bpe_tokens'] = json2.Any(total_tokens)
+	out['latency_ms'] = summarize_ms(total_ms).to_any()
+	out['workloads'] = json2.Any(per_workload)
+	return out
+}
+
+fn measure_live_tmux_lane(tmux_bin ?string, fixtures []AgentFixture, scripts map[string]string, work_dir string, iterations int) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	bin := tmux_bin or {
+		out['status'] = json2.Any('skipped')
+		out['classification'] = json2.Any(Classification.skipped.code())
+		out['skip_reason'] = json2.Any('tmux binary not found')
+		return out
+	}
+	out['binary'] = json2.Any(bin)
+	sock := 'witty-ag-live-${os.getpid()}'
+	tcfg := os.join_path(work_dir, 'tmux-agent.conf')
+	os.write_file(tcfg, 'set -g status off\nset -g history-limit 10000\nset -g escape-time 0\nset -g remain-on-exit on\n') or {}
+	sleep_bin := os.find_abs_path_of_executable('sleep') or { 'sleep' }
+	_ = run_cmd_wait_exit([bin, '-f', tcfg, '-L', sock, 'new-session', '-d', '-s', 'keepalive',
+		'-x', '120', '-y', '40', '${shell_quote_arg(sleep_bin)} 300'])
+	rc_p, spid_out := run_cmd_capture([bin, '-L', sock, 'display-message', '-p', '#{pid}'])
+	srv_pid := if rc_p == 0 && is_all_digits(spid_out.trim_space()) {
+		spid_out.trim_space().int()
+	} else {
+		0
+	}
+	defer {
+		stop_tmux_server_clean(bin, sock, srv_pid)
+	}
+	if srv_pid <= 0 {
+		out['status'] = json2.Any('failed')
+		out['classification'] = json2.Any(Classification.fail.code())
+		out['skip_reason'] = json2.Any('failed to start isolated tmux server')
+		return out
+	}
+
+	mut per_workload := map[string]json2.Any{}
+	mut plain_tokens := 0
+	mut ansi_tokens := 0
+	mut all_ms := []f64{}
+	mut rss_samples := []i64{}
+	mut pss_samples := []i64{}
+	mut uss_samples := []i64{}
+	mut measured_n := 0
+
+	for fx in fixtures {
+		sc := scripts[fx.id] or { continue }
+		mut lat := []f64{}
+		mut cap_plain := ''
+		mut cap_ansi := ''
+		mut err_msg := ''
+		for it in 0 .. (if iterations > 0 { iterations } else { 1 }) {
+			sig := 'done_${fx.id}_${it}'
+			wname := 'w_${fx.id}_${it}'
+			cmd_str := if fx.interactive {
+				'${shell_quote_arg(sc)} & p=\$!; sleep 0.12; ${shell_quote_arg(bin)} -L ${shell_quote_arg(sock)} wait-for -S ${sig}; wait \$p 2>/dev/null || true'
+			} else {
+				'${shell_quote_arg(sc)}; ${shell_quote_arg(bin)} -L ${shell_quote_arg(sock)} wait-for -S ${sig}'
+			}
+			t0 := monotonic_now_ns()
+			rc_w := run_cmd_wait_exit([bin, '-L', sock, 'new-window', '-t', 'keepalive', '-n',
+				wname, cmd_str])
+			if rc_w != 0 {
+				err_msg = 'tmux new-window exited ${rc_w}'
+				break
+			}
+			wres := run_live_cmd_timeout([bin, '-L', sock, 'wait-for', sig], none, 15.0)
+			if wres.timed_out || wres.exit_code != 0 {
+				err_msg = 'tmux wait-for failed: ${wres.stderr.trim_space()}'
+				break
+			}
+			r_plain := run_live_cmd_timeout([bin, '-L', sock, 'capture-pane', '-t', 'keepalive:${wname}',
+				'-p'], none, 5.0)
+			r_ansi := run_live_cmd_timeout([bin, '-L', sock, 'capture-pane', '-t', 'keepalive:${wname}',
+				'-p', '-e'], none, 5.0)
+			elapsed := round3(f64(monotonic_now_ns() - t0) / 1e6)
+			lat << elapsed
+			all_ms << elapsed
+			cap_plain = r_plain.stdout
+			cap_ansi = r_ansi.stdout
+			if it == 0 && srv_pid > 0 {
+				snap := sample_process_tree(srv_pid, '', '/proc')
+				if r := snap['total_rss_kb'] {
+					if !(r is json2.Null) {
+						rss_samples << r.i64()
+					}
+				}
+				if p := snap['total_pss_kb'] {
+					if !(p is json2.Null) {
+						pss_samples << p.i64()
+					}
+				}
+				if u := snap['total_uss_kb'] {
+					if !(u is json2.Null) {
+						uss_samples << u.i64()
+					}
+				}
+			}
+			_ = run_cmd_wait_exit([bin, '-L', sock, 'kill-window', '-t', 'keepalive:${wname}'])
+		}
+		if err_msg != '' {
+			mut entry := map[string]json2.Any{}
+			entry['status'] = json2.Any('failed')
+			entry['classification'] = json2.Any(Classification.fail.code())
+			entry['skip_reason'] = json2.Any(err_msg)
+			per_workload[fx.id] = json2.Any(entry)
+			continue
+		}
+		ptok := count_measured_text_tokens(cap_plain)
+		atok := count_measured_text_tokens(cap_ansi)
+		plain_tokens += ptok
+		ansi_tokens += atok
+		measured_n++
+		mut entry := map[string]json2.Any{}
+		entry['status'] = json2.Any('ok')
+		entry['classification'] = json2.Any(Classification.pass.code())
+		entry['latency_ms'] = summarize_ms(lat).to_any()
+		entry['plain_bytes'] = json2.Any(cap_plain.len)
+		entry['plain_bpe_tokens'] = json2.Any(ptok)
+		entry['ansi_bytes'] = json2.Any(cap_ansi.len)
+		entry['ansi_bpe_tokens'] = json2.Any(atok)
+		entry['is_estimated'] = json2.Any(false)
+		per_workload[fx.id] = json2.Any(entry)
+	}
+
+	out['status'] = json2.Any(if measured_n > 0 { 'ok' } else { 'failed' })
+	out['classification'] = json2.Any(if measured_n > 0 {
+		Classification.pass.code()
+	} else {
+		Classification.fail.code()
+	})
+	out['workloads_measured'] = json2.Any(measured_n)
+	out['total_plain_bpe_tokens'] = json2.Any(plain_tokens)
+	out['total_ansi_bpe_tokens'] = json2.Any(ansi_tokens)
+	out['latency_ms'] = summarize_ms(all_ms).to_any()
+	if rss_samples.len > 0 {
+		out['server_rss_kb'] = json2.Any(rss_samples[rss_samples.len - 1])
+	}
+	if pss_samples.len > 0 {
+		out['server_pss_kb'] = json2.Any(pss_samples[pss_samples.len - 1])
+	}
+	if uss_samples.len > 0 {
+		out['server_uss_kb'] = json2.Any(uss_samples[uss_samples.len - 1])
+	}
+	out['workloads'] = json2.Any(per_workload)
+	return out
+}
+
+fn measure_live_witty_agent_lane(witty_probe map[string]json2.Any, fixtures []AgentFixture, scripts map[string]string, work_dir string, cfg AgentWorkloadConfig) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	found := (witty_probe['binary_found'] or { json2.Any(false) }).bool()
+	wbin := (witty_probe['binary_path'] or { json2.Any('') }).str()
+	if !found || wbin == '' {
+		out['status'] = json2.Any('skipped')
+		out['classification'] = json2.Any(Classification.skipped.code())
+		out['skip_reason'] = json2.Any('witty binary not configured or found on PATH')
+		return out
+	}
+	has_headless := (witty_probe['supports_headless'] or { json2.Any(false) }).bool()
+	has_session := (witty_probe['supports_session_cmd'] or { json2.Any(false) }).bool()
+	has_screen := (witty_probe['supports_screen_cmd'] or { json2.Any(false) }).bool()
+	if !has_headless || !has_session || !has_screen {
+		out['status'] = json2.Any('unsupported')
+		out['classification'] = json2.Any(Classification.unsupported.code())
+		out['skip_reason'] = json2.Any('witty binary does not expose --headless, session, and screen CLI subcommands yet')
+		return out
+	}
+
+	out['binary'] = json2.Any(wbin)
+	short_xr := os.join_path(os.temp_dir(), 'wag_${os.getpid()}_${monotonic_now_ns() % 1000000}')
+	os.mkdir_all(short_xr) or {}
+	os.chmod(short_xr, 0o700) or {}
+	defer {
+		os.rmdir_all(short_xr) or {}
+	}
+	mut wenv := os.environ()
+	wenv['XDG_RUNTIME_DIR'] = short_xr
+
+	est_img_tokens, tiles := estimate_vision_tile_tokens(cfg.viewport_width, cfg.viewport_height)
+	mut per_workload := map[string]json2.Any{}
+	mut mode_tok_totals := {
+		'E_full_plain_text_snapshot': 0
+		'F_structured_json_snapshot': 0
+		'G_incremental_text_diff':    0
+		'H_event_driven_structured':  0
+	}
+	mut all_ms := []f64{}
+	mut rss_kb_last := i64(0)
+	mut pss_kb_last := i64(0)
+	mut uss_kb_last := i64(0)
+	mut ok_workloads := 0
+
+	for fx in fixtures {
+		sc := scripts[fx.id] or { continue }
+		mut lat := []f64{}
+		mut text_toks := 0
+		mut json_toks := 0
+		mut diff_toks := 0
+		mut evt_toks := 0
+		mut png_bytes := 0
+		mut err_msg := ''
+
+		for it in 0 .. (if cfg.iterations > 0 { cfg.iterations } else { 1 }) {
+			sid := 'ag_${os.getpid()}_${fx.id}_${it}'
+			t0 := monotonic_now_ns()
+			cr := run_live_cmd_timeout([wbin, 'session', 'create', '--session=${sid}', '--agent',
+				'--detach', '--cols=120', '--rows=40', '-e', '/bin/sh', sc], wenv, 10.0)
+			if cr.timed_out || cr.exit_code != 0 {
+				err_msg = 'witty session create failed: ${cr.stderr.trim_space()}'
+				break
+			}
+
+			wait_args := if fx.interactive {
+				[wbin, 'session', 'wait', '--session=${sid}', '--idle-ms=80', '--timeout-ms=5000']
+			} else {
+				[wbin, 'session', 'wait', '--session=${sid}', '--until-exit', '--timeout-ms=5000']
+			}
+			wr := run_live_cmd_timeout(wait_args, wenv, 8.0)
+			if wr.timed_out {
+				_ = run_live_cmd_timeout([wbin, 'session', 'close', '--session=${sid}'], wenv, 3.0)
+				err_msg = 'witty session wait timed out'
+				break
+			}
+
+			insp := run_live_cmd_timeout([wbin, 'session', 'inspect', '--session=${sid}'], wenv, 5.0)
+			if insp.exit_code == 0 && it == 0 {
+				if parsed := json2.decode[json2.Any](insp.stdout) {
+					mp := parsed.as_map()
+					spid := (mp['pid'] or { json2.Any(0) }).int()
+					if spid > 0 {
+						ps := sample_process_tree(spid, '', '/proc')
+						rss_kb_last = (ps['total_rss_kb'] or { json2.Any(0) }).i64()
+						pss_kb_last = (ps['total_pss_kb'] or { json2.Any(0) }).i64()
+						uss_kb_last = (ps['total_uss_kb'] or { json2.Any(0) }).i64()
+					}
+				}
+			}
+
+			r_txt := run_live_cmd_timeout([wbin, 'screen', '--session=${sid}', '--text'], wenv, 5.0)
+			r_json := run_live_cmd_timeout([wbin, 'screen', '--session=${sid}', '--json'], wenv, 5.0)
+			r_diff := run_live_cmd_timeout([wbin, 'screen', '--session=${sid}', '--diff',
+				'--since=0'], wenv, 5.0)
+			r_evt := run_live_cmd_timeout([wbin, 'session', 'events', '--session=${sid}',
+				'--since=0'], wenv, 5.0)
+			png_path := os.join_path(work_dir, 'ag_${fx.id}_${it}.png')
+			r_ss := run_live_cmd_timeout([wbin, 'session', 'screenshot', '--session=${sid}',
+				'--output=${png_path}'], wenv, 8.0)
+			if r_ss.exit_code == 0 && os.is_file(png_path) {
+				png_bytes = int(os.file_size(png_path))
+			}
+
+			_ = run_live_cmd_timeout([wbin, 'session', 'close', '--session=${sid}'], wenv, 3.0)
+			elapsed := round3(f64(monotonic_now_ns() - t0) / 1e6)
+			lat << elapsed
+			all_ms << elapsed
+
+			text_toks = count_measured_text_tokens(r_txt.stdout)
+			json_toks = count_measured_text_tokens(r_json.stdout)
+			diff_toks = count_measured_text_tokens(r_diff.stdout)
+			evt_toks = count_measured_text_tokens(r_evt.stdout)
+		}
+		if err_msg != '' {
+			mut entry := map[string]json2.Any{}
+			entry['status'] = json2.Any('failed')
+			entry['classification'] = json2.Any(Classification.fail.code())
+			entry['skip_reason'] = json2.Any(err_msg)
+			per_workload[fx.id] = json2.Any(entry)
+			continue
+		}
+		ok_workloads++
+		mode_tok_totals['E_full_plain_text_snapshot'] += text_toks
+		mode_tok_totals['F_structured_json_snapshot'] += json_toks
+		mode_tok_totals['G_incremental_text_diff'] += diff_toks
+		mode_tok_totals['H_event_driven_structured'] += evt_toks
+
+		mut entry := map[string]json2.Any{}
+		entry['status'] = json2.Any('ok')
+		entry['classification'] = json2.Any(Classification.pass.code())
+		entry['latency_ms'] = summarize_ms(lat).to_any()
+		entry['e_plain_text_bpe_tokens'] = json2.Any(text_toks)
+		entry['f_structured_json_bpe_tokens'] = json2.Any(json_toks)
+		entry['g_diff_bpe_tokens'] = json2.Any(diff_toks)
+		entry['h_events_bpe_tokens'] = json2.Any(evt_toks)
+		entry['a_screenshot_png_bytes'] = json2.Any(png_bytes)
+		entry['a_screenshot_est_image_tokens'] = json2.Any(est_img_tokens)
+		entry['a_screenshot_vision_tiles'] = json2.Any(tiles)
+		entry['is_estimated_text'] = json2.Any(false)
+		entry['is_estimated_screenshot'] = json2.Any(true)
+		per_workload[fx.id] = json2.Any(entry)
+	}
+
+	out['status'] = json2.Any(if ok_workloads > 0 { 'ok' } else { 'failed' })
+	out['classification'] = json2.Any(if ok_workloads > 0 {
+		Classification.pass.code()
+	} else {
+		Classification.fail.code()
+	})
+	out['workloads_measured'] = json2.Any(ok_workloads)
+	out['latency_ms'] = summarize_ms(all_ms).to_any()
+	if rss_kb_last > 0 {
+		out['session_rss_kb'] = json2.Any(rss_kb_last)
+		out['session_pss_kb'] = json2.Any(pss_kb_last)
+		out['session_uss_kb'] = json2.Any(uss_kb_last)
+	}
+	mut mt := map[string]json2.Any{}
+	for k, v in mode_tok_totals {
+		mt[k] = json2.Any(v)
+	}
+	out['mode_token_totals'] = json2.Any(mt)
+	out['workloads'] = json2.Any(per_workload)
+	return out
+}
+
+fn measure_live_xvnc_xterm_lane(xterm_bin ?string, extra_dirs []string, x11_backend string, fixtures []AgentFixture, scripts map[string]string, work_dir string, iterations int) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	xbin := xterm_bin or {
+		out['status'] = json2.Any('skipped')
+		out['classification'] = json2.Any(Classification.skipped.code())
+		out['skip_reason'] = json2.Any('xterm binary not found on PATH or --competitor-bin-dir')
+		return out
+	}
+	out['binary'] = json2.Any(xbin)
+	if host_platform_key() != 'linux' {
+		out['status'] = json2.Any('unsupported')
+		out['classification'] = json2.Any(Classification.unsupported.code())
+		out['skip_reason'] = json2.Any('Xvnc+xterm requires Linux')
+		return out
+	}
+
+	if x11_backend.trim_space().to_lower() == 'none' {
+		out['status'] = json2.Any('not_run')
+		out['classification'] = json2.Any(Classification.not_run.code())
+		out['skip_reason'] = json2.Any('x11-backend=none')
+		return out
+	}
+	req := if x11_backend == '' { 'auto' } else { x11_backend }
+	mut x_srv := start_xvnc_session_with_dirs(req, extra_dirs)
+	defer {
+		x_srv.stop()
+	}
+	if x_srv.status != 'ok' {
+		out['status'] = json2.Any(x_srv.status)
+		out['classification'] = json2.Any(x_srv.classification)
+		out['skip_reason'] = json2.Any(x_srv.reason)
+		return out
+	}
+	out['x11_backend'] = json2.Any(x_srv.backend)
+	out['x11_display'] = json2.Any(x_srv.display_name)
+	out['x11_server_bin'] = json2.Any(x_srv.server_bin)
+
+	mut xenv := os.environ()
+	xenv['DISPLAY'] = x_srv.display_name
+	xenv.delete('WAYLAND_DISPLAY')
+	xenv.delete('WAYLAND_SOCKET')
+
+	clock_cmd := prepare_clock_helper(work_dir)
+	mut quoted_clock := []string{cap: clock_cmd.len}
+	for c in clock_cmd {
+		quoted_clock << shell_quote_arg(c)
+	}
+	clock_str := quoted_clock.join(' ')
+	mut per_workload := map[string]json2.Any{}
+	mut all_ms := []f64{}
+	mut rss_samples := []i64{}
+	mut ok_n := 0
+
+	for fx in fixtures {
+		if fx.interactive {
+			mut entry := map[string]json2.Any{}
+			entry['status'] = json2.Any('unsupported')
+			entry['classification'] = json2.Any(Classification.unsupported.code())
+			entry['skip_reason'] = json2.Any('xterm lacks programmatic structured/text screen readback for interactive TUI state')
+			per_workload[fx.id] = json2.Any(entry)
+			continue
+		}
+		sc := scripts[fx.id] or { continue }
+		mut lat := []f64{}
+		mut err_msg := ''
+		for it in 0 .. (if iterations > 0 { iterations } else { 1 }) {
+			sent := os.join_path(work_dir, 'xterm_${fx.id}_${it}.ready')
+			if os.exists(sent) {
+				os.rm(sent) or {}
+			}
+			cmd_sh := '${shell_quote_arg(sc)} >/dev/null && ${clock_str} ${shell_quote_arg(sent)} && sleep 0.25'
+			t0 := monotonic_now_ns()
+			mut xp := os.new_process(xbin)
+			xp.use_pgroup = true
+			xp.set_args(['-display', x_srv.display_name, '-geometry', '120x40', '-e', '/bin/sh',
+				'-c', cmd_sh])
+			xp.set_environment(xenv)
+			xp.set_redirect_stdio()
+			mark_extra_fds_cloexec()
+			xp.run()
+			sw := time.new_stopwatch()
+			mut sampled := false
+			for xp.is_alive() && sw.elapsed().seconds() < 15.0 {
+				if os.is_file(sent) && !sampled {
+					sampled = true
+					if it == 0 {
+						snap := sample_process_tree(xp.pid, '', '/proc')
+						if r := snap['total_rss_kb'] {
+							if !(r is json2.Null) {
+								rss_samples << r.i64()
+							}
+						}
+					}
+				}
+				time.sleep(10 * time.millisecond)
+			}
+			if xp.is_alive() {
+				terminate_process_group(mut xp)
+				err_msg = 'xterm timed out after 15s'
+				break
+			}
+			xp.wait()
+			rc := xp.code
+			xp.close()
+			if rc != 0 || !os.is_file(sent) {
+				err_msg = 'xterm exited ${rc} without ready sentinel'
+				break
+			}
+			ms := round3(f64(monotonic_now_ns() - t0) / 1e6)
+			lat << ms
+			all_ms << ms
+		}
+		if err_msg != '' {
+			mut entry := map[string]json2.Any{}
+			entry['status'] = json2.Any('failed')
+			entry['classification'] = json2.Any(Classification.fail.code())
+			entry['skip_reason'] = json2.Any(err_msg)
+			per_workload[fx.id] = json2.Any(entry)
+			continue
+		}
+		ok_n++
+		mut entry := map[string]json2.Any{}
+		entry['status'] = json2.Any('ok')
+		entry['classification'] = json2.Any(Classification.pass.code())
+		entry['latency_ms'] = summarize_ms(lat).to_any()
+		entry['programmatic_readback'] = json2.Any(false)
+		per_workload[fx.id] = json2.Any(entry)
+	}
+	out['status'] = json2.Any(if ok_n > 0 { 'ok' } else { 'failed' })
+	out['classification'] = json2.Any(if ok_n > 0 {
+		Classification.pass.code()
+	} else {
+		Classification.fail.code()
+	})
+	out['workloads_measured'] = json2.Any(ok_n)
+	out['latency_ms'] = summarize_ms(all_ms).to_any()
+	if rss_samples.len > 0 {
+		out['xterm_rss_kb'] = json2.Any(rss_samples[rss_samples.len - 1])
+	}
+	out['workloads'] = json2.Any(per_workload)
+	return out
+}
+
+fn measure_headless_session_scaling(witty_probe map[string]json2.Any, tmux_bin ?string, counts []int, env_info map[string]json2.Any, work_dir string) map[string]json2.Any {
+	mut out := map[string]json2.Any{}
+	has_witty := (witty_probe['binary_found'] or { json2.Any(false) }).bool() &&
+		(witty_probe['supports_headless'] or { json2.Any(false) }).bool() &&
+		(witty_probe['supports_session_cmd'] or { json2.Any(false) }).bool()
+	wbin := (witty_probe['binary_path'] or { json2.Any('') }).str()
+	sleep_bin := os.find_abs_path_of_executable('sleep') or { 'sleep' }
+
+	// 1. Witty headless --agent scaling (or UNSUPPORTED pre-w33-agent)
+	mut witty_scale := map[string]json2.Any{}
+	if !has_witty {
+		witty_scale['status'] = json2.Any(witty_probe['status'] or { json2.Any('unsupported') })
+		witty_scale['classification'] = json2.Any(witty_probe['classification'] or {
+			json2.Any(Classification.unsupported.code())
+		})
+		witty_scale['skip_reason'] = witty_probe['reason'] or {
+			json2.Any('witty headless session CLI unavailable')
+		}
+	} else {
+		short_xr := os.join_path(os.temp_dir(), 'wag_sc_${os.getpid()}_${monotonic_now_ns() % 1000000}')
+		os.mkdir_all(short_xr) or {}
+		os.chmod(short_xr, 0o700) or {}
+		defer {
+			os.rmdir_all(short_xr) or {}
+		}
+		mut wenv := os.environ()
+		wenv['XDG_RUNTIME_DIR'] = short_xr
+
+		mut tiers := map[string]json2.Any{}
+		for n_sess in counts {
+			tkey := '${n_sess}'
+			safe, rsn := check_headless_session_sweep_safety(n_sess, env_info)
+			if !safe {
+				mut te := map[string]json2.Any{}
+				te['session_count'] = json2.Any(n_sess)
+				te['status'] = json2.Any('blocked')
+				te['classification'] = json2.Any(Classification.blocked.code())
+				te['skip_reason'] = opt_str_any(rsn)
+				tiers[tkey] = json2.Any(te)
+				continue
+			}
+			mut sids := []string{cap: n_sess}
+			mut pids := []int{cap: n_sess}
+			mut spawn_err := ?string(none)
+			t0 := monotonic_now_ns()
+			for si in 0 .. n_sess {
+				sid := 'sc_${os.getpid()}_${n_sess}_${si}'
+				res := run_live_cmd_timeout([wbin, 'session', 'create', '--session=${sid}', '--headless',
+					'--agent', '--detach', '--cols=120', '--rows=40', '-e', sleep_bin, '120'],
+					wenv, 10.0)
+				if res.timed_out || res.exit_code != 0 {
+					spawn_err = 'witty session ${si}/${n_sess} failed: ${res.stderr.trim_space()}'
+					break
+				}
+				sids << sid
+				if parsed := json2.decode[json2.Any](res.stdout) {
+					pid := (parsed.as_map()['pid'] or { json2.Any(0) }).int()
+					if pid > 0 {
+						pids << pid
+					}
+				}
+			}
+			spawn_ms := round3(f64(monotonic_now_ns() - t0) / 1e6)
+			mut tot_rss := i64(0)
+			mut tot_pss := i64(0)
+			mut tot_uss := i64(0)
+			for pid in pids {
+				snap := sample_process_tree(pid, '', '/proc')
+				if r := snap['total_rss_kb'] {
+					if !(r is json2.Null) {
+						tot_rss += r.i64()
+					}
+				}
+				if p := snap['total_pss_kb'] {
+					if !(p is json2.Null) {
+						tot_pss += p.i64()
+					}
+				}
+				if u := snap['total_uss_kb'] {
+					if !(u is json2.Null) {
+						tot_uss += u.i64()
+					}
+				}
+			}
+			for sid in sids {
+				_ = run_live_cmd_timeout([wbin, 'session', 'close', '--session=${sid}'], wenv, 3.0)
+			}
+			if se := spawn_err {
+				mut te := map[string]json2.Any{}
+				te['session_count'] = json2.Any(n_sess)
+				te['status'] = json2.Any('failed')
+				te['classification'] = json2.Any(Classification.fail.code())
+				te['skip_reason'] = json2.Any(se)
+				tiers[tkey] = json2.Any(te)
+				continue
+			}
+			mut te := map[string]json2.Any{}
+			te['session_count'] = json2.Any(n_sess)
+			te['status'] = json2.Any('ok')
+			te['classification'] = json2.Any(Classification.pass.code())
+			te['spawn_total_ms'] = json2.Any(spawn_ms)
+			te['spawn_per_session_ms'] = json2.Any(round3(spawn_ms / f64(n_sess)))
+			te['total_rss_kb'] = json2.Any(tot_rss)
+			te['total_rss_mib'] = json2.Any(round3(f64(tot_rss) / 1024.0))
+			te['total_pss_kb'] = json2.Any(tot_pss)
+			te['total_pss_mib'] = json2.Any(round3(f64(tot_pss) / 1024.0))
+			te['total_uss_kb'] = json2.Any(tot_uss)
+			te['total_uss_mib'] = json2.Any(round3(f64(tot_uss) / 1024.0))
+			te['rss_per_session_kb'] = json2.Any(round3(f64(tot_rss) / f64(n_sess)))
+			te['uss_per_session_kb'] = json2.Any(round3(f64(tot_uss) / f64(n_sess)))
+			tiers[tkey] = json2.Any(te)
+		}
+		witty_scale['status'] = json2.Any('ok')
+		witty_scale['classification'] = json2.Any(Classification.pass.code())
+		witty_scale['tiers'] = json2.Any(tiers)
+	}
+	out['witty_headless'] = json2.Any(witty_scale)
+
+	// 2. tmux headless session scaling (real 1..100+ server/window baseline)
+	mut tmux_scale := map[string]json2.Any{}
+	if tbin := tmux_bin {
+		tcfg := os.join_path(work_dir, 'tmux-scale.conf')
+		os.write_file(tcfg, 'set -g status off\nset -g history-limit 2000\nset -g escape-time 0\n') or {}
+		mut tiers := map[string]json2.Any{}
+		for n_sess in counts {
+			tkey := '${n_sess}'
+			safe, rsn := check_headless_session_sweep_safety(n_sess, env_info)
+			if !safe {
+				mut te := map[string]json2.Any{}
+				te['session_count'] = json2.Any(n_sess)
+				te['status'] = json2.Any('blocked')
+				te['classification'] = json2.Any(Classification.blocked.code())
+				te['skip_reason'] = opt_str_any(rsn)
+				tiers[tkey] = json2.Any(te)
+				continue
+			}
+			sock := 'witty-ag-sc-${os.getpid()}-${n_sess}'
+			t0 := monotonic_now_ns()
+			rc_0 := run_cmd_wait_exit([tbin, '-f', tcfg, '-L', sock, 'new-session', '-d', '-s',
+				'sc', '-x', '120', '-y', '40', '${shell_quote_arg(sleep_bin)} 120'])
+			rc_p, spid_out := run_cmd_capture([tbin, '-L', sock, 'display-message', '-p', '#{pid}'])
+			spid := if rc_p == 0 && is_all_digits(spid_out.trim_space()) {
+				spid_out.trim_space().int()
+			} else {
+				0
+			}
+			mut spawn_err := if rc_0 != 0 { ?string('tmux initial session exited ${rc_0}') } else { ?string(none) }
+			if spawn_err == none {
+				for wi in 1 .. n_sess {
+					rc_w := run_cmd_wait_exit([tbin, '-L', sock, 'new-window', '-t', 'sc',
+						'${shell_quote_arg(sleep_bin)} 120'])
+					if rc_w != 0 {
+						spawn_err = 'tmux window ${wi}/${n_sess} failed (${rc_w})'
+						break
+					}
+				}
+			}
+			spawn_ms := round3(f64(monotonic_now_ns() - t0) / 1e6)
+			snap := if spid > 0 { sample_process_tree(spid, '', '/proc') } else { map[string]json2.Any{} }
+			stop_tmux_server_clean(tbin, sock, spid)
+
+			if se := spawn_err {
+				mut te := map[string]json2.Any{}
+				te['session_count'] = json2.Any(n_sess)
+				te['status'] = json2.Any('failed')
+				te['classification'] = json2.Any(Classification.fail.code())
+				te['skip_reason'] = json2.Any(se)
+				tiers[tkey] = json2.Any(te)
+				continue
+			}
+			tot_rss := (snap['total_rss_kb'] or { json2.Any(0) }).i64()
+			tot_pss := (snap['total_pss_kb'] or { json2.Any(0) }).i64()
+			tot_uss := (snap['total_uss_kb'] or { json2.Any(0) }).i64()
+			mut te := map[string]json2.Any{}
+			te['session_count'] = json2.Any(n_sess)
+			te['status'] = json2.Any('ok')
+			te['classification'] = json2.Any(Classification.pass.code())
+			te['spawn_total_ms'] = json2.Any(spawn_ms)
+			te['spawn_per_session_ms'] = json2.Any(round3(spawn_ms / f64(n_sess)))
+			te['total_rss_kb'] = json2.Any(tot_rss)
+			te['total_rss_mib'] = json2.Any(round3(f64(tot_rss) / 1024.0))
+			te['total_pss_kb'] = json2.Any(tot_pss)
+			te['total_pss_mib'] = json2.Any(round3(f64(tot_pss) / 1024.0))
+			te['total_uss_kb'] = json2.Any(tot_uss)
+			te['total_uss_mib'] = json2.Any(round3(f64(tot_uss) / 1024.0))
+			te['rss_per_session_kb'] = json2.Any(round3(f64(tot_rss) / f64(n_sess)))
+			te['uss_per_session_kb'] = json2.Any(round3(f64(tot_uss) / f64(n_sess)))
+			tiers[tkey] = json2.Any(te)
+		}
+		tmux_scale['status'] = json2.Any('ok')
+		tmux_scale['classification'] = json2.Any(Classification.pass.code())
+		tmux_scale['tiers'] = json2.Any(tiers)
+	} else {
+		tmux_scale['status'] = json2.Any('skipped')
+		tmux_scale['classification'] = json2.Any(Classification.skipped.code())
+		tmux_scale['skip_reason'] = json2.Any('tmux binary not found')
+	}
+	out['tmux'] = json2.Any(tmux_scale)
+	return out
+}
+
+pub fn run_live_agent_workloads(cfg AgentWorkloadConfig, fixtures []AgentFixture, env_info map[string]json2.Any, mut witty_probe map[string]json2.Any) map[string]json2.Any {
+	extra_dirs := if cfg.competitor_bin_dir != '' {
+		[os.real_path(cfg.competitor_bin_dir)]
+	} else {
+		[]string{}
+	}
+	work_dir := os.join_path(os.temp_dir(), 'witty-ag-live-${os.getpid()}-${monotonic_now_ns() % 1000000}')
+	os.mkdir_all(work_dir) or {}
+	defer {
+		os.rmdir_all(work_dir) or {}
+	}
+
+	mut scripts := map[string]string{}
+	for fx in fixtures {
+		if sc := write_live_payload_script(work_dir, fx) {
+			scripts[fx.id] = sc
+		}
+	}
+
+	bash_bin := find_executable_with_fallback('bash', extra_dirs)
+	tmux_bin := find_executable_with_fallback('tmux', extra_dirs)
+	xterm_bin := find_executable_with_fallback('xterm', extra_dirs)
+
+	witty_lane := measure_live_witty_agent_lane(witty_probe, fixtures, scripts, work_dir, cfg)
+	witty_probe['status'] = witty_lane['status'] or { json2.Any('unsupported') }
+	witty_probe['classification'] = witty_lane['classification'] or {
+		json2.Any(Classification.unsupported.code())
+	}
+	if sr := witty_lane['skip_reason'] {
+		witty_probe['reason'] = sr
+	} else if (witty_probe['classification'] or { json2.Any('') }).str() == 'PASS' {
+		witty_probe['reason'] = json2.Any('live witty headless/agent suite executed')
+	}
+
+	bash_lane := measure_live_bash_lane(bash_bin, fixtures, scripts, cfg.iterations)
+	tmux_lane := measure_live_tmux_lane(tmux_bin, fixtures, scripts, work_dir, cfg.iterations)
+	xterm_lane := measure_live_xvnc_xterm_lane(xterm_bin, extra_dirs, cfg.x11_backend,
+		fixtures, scripts, work_dir, cfg.iterations)
+
+	counts := if cfg.session_counts.len > 0 {
+		cfg.session_counts
+	} else {
+		[1, 5, 10, 25, 50, 100]
+	}
+	scaling := measure_headless_session_scaling(witty_probe, tmux_bin, counts, env_info,
+		work_dir)
+
+	mut lanes := map[string]json2.Any{}
+	lanes['witty_headless_agent'] = json2.Any(witty_lane)
+	lanes['direct_bash'] = json2.Any(bash_lane)
+	lanes['tmux_capture'] = json2.Any(tmux_lane)
+	lanes['xvnc_xterm'] = json2.Any(xterm_lane)
+
+	mut out := map[string]json2.Any{}
+	out['status'] = json2.Any('ok')
+	out['classification'] = json2.Any(Classification.pass.code())
+	out['iterations'] = json2.Any(cfg.iterations)
+	out['competitor_bin_dir'] = if cfg.competitor_bin_dir != '' {
+		json2.Any(os.real_path(cfg.competitor_bin_dir))
+	} else {
+		json2.Any(json2.Null{})
+	}
+	out['lanes'] = json2.Any(lanes)
+	out['session_scaling'] = json2.Any(scaling)
+	return out
 }
 
 pub fn render_agent_workloads_markdown(report map[string]json2.Any) string {
@@ -414,5 +1376,20 @@ pub fn render_agent_workloads_markdown(report map[string]json2.Any) string {
 	}
 	sb.writeln('')
 	sb.writeln('Note: Measured text tokens come from the embedded deterministic byte-level BPE tokenizer (`is_estimated: false`). Image tokens use the documented 512px tile model (`is_estimated: true`) and are never blended into measured text metrics.')
+	if le_any := report['live_execution'] {
+		le := le_any.as_map()
+		sb.writeln('')
+		sb.writeln('## Live Execution Lanes')
+		sb.writeln('')
+		sb.writeln('| Lane | Classification | Workloads Measured |')
+		sb.writeln('| --- | --- | ---: |')
+		lanes := (le['lanes'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		for lane_id in ['witty_headless_agent', 'direct_bash', 'tmux_capture', 'xvnc_xterm'] {
+			lm := (lanes[lane_id] or { json2.Any(map[string]json2.Any{}) }).as_map()
+			cls := (lm['classification'] or { json2.Any('NOT_RUN') }).str()
+			wm := (lm['workloads_measured'] or { json2.Any(0) }).int()
+			sb.writeln('| `${lane_id}` | `${cls}` | ${wm} |')
+		}
+	}
 	return sb.str()
 }

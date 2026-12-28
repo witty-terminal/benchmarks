@@ -88,7 +88,7 @@ fn main() {
 	vte_tiers_raw := fp.string('vte-scrollback-tiers', 0, '0,100000,1000000', 'Comma-separated witty-bench max-scrollback tiers')
 	window_sweep_raw := fp.string('window-sweep-counts', 0, '1,5,10,25', 'Comma-separated window counts for server/client scalability sweep')
 	wayland_backend := fp.string('wayland-backend', 0, 'none', 'Optional isolated Wayland hook (none|auto|weston-headless|cage-headless)')
-	x11_backend := fp.string('x11-backend', 0, 'none', 'Optional isolated X11 server hook (none|auto|xvnc)')
+	x11_backend := fp.string('x11-backend', 0, 'none', 'Optional isolated X11 server hook (none|auto|xvnc|xvfb)')
 	skip_idle_power := fp.bool('skip-idle-power', 0, false, 'Skip idle_power measurement')
 	skip_scrollback_scaling := fp.bool('skip-scrollback-scaling', 0, false, 'Skip scrollback_scaling measurement')
 	skip_frame_pacing := fp.bool('skip-frame-pacing', 0, false, 'Skip first_frame and frame_pacing measurement')

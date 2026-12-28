@@ -2149,6 +2149,381 @@ pub fn measure_foot_server_client(foot_bin string, footclient_bin string, config
 	return out
 }
 
+fn measure_witty_client_once(witty_bin string, ipc_class string, xdg_runtime string, xdg_config string, clock_cmd []string, sentinel string, timeout_sec f64) !f64 {
+	if os.exists(sentinel) {
+		os.rm(sentinel) or {}
+	}
+	mut args := ['+new-window', '--class=${ipc_class}', '-e']
+	args << clock_cmd
+	args << sentinel
+	t0_ns := monotonic_now_ns()
+	mut p := os.new_process(witty_bin)
+	p.use_pgroup = true
+	p.set_args(args)
+	mut env := os.environ()
+	env['XDG_RUNTIME_DIR'] = xdg_runtime
+	env['XDG_CONFIG_HOME'] = xdg_config
+	p.set_environment(env)
+	p.set_redirect_stdio()
+	mark_extra_fds_cloexec()
+	p.run()
+	sw := time.new_stopwatch()
+	mut timed_out := false
+	for p.is_alive() {
+		if sw.elapsed().seconds() >= timeout_sec {
+			timed_out = true
+			break
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	if timed_out {
+		terminate_process_group(mut p)
+		return error('witty +new-window client timed out after ${timeout_sec}s')
+	}
+	err_txt := p.stderr_slurp()
+	p.wait()
+	rc := p.code
+	p.close()
+	if rc != 0 {
+		return error('witty +new-window exited ${rc}: ${err_txt.trim_space()}')
+	}
+	for !os.exists(sentinel) && sw.elapsed().seconds() < timeout_sec {
+		time.sleep(2 * time.millisecond)
+	}
+	if !os.exists(sentinel) {
+		return error('witty +new-window child failed to emit ready sentinel ${sentinel}')
+	}
+	t_exit_ns := monotonic_now_ns()
+	mut ready_ms := f64(t_exit_ns - t0_ns) / 1e6
+	txt := (os.read_file(sentinel) or { '' }).trim_space()
+	if is_all_digits(txt) {
+		t_ready := txt.i64()
+		if t_ready >= t0_ns {
+			ready_ms = f64(t_ready - t0_ns) / 1e6
+		}
+	}
+	return ready_ms
+}
+
+fn split_tree_daemon_vs_children(snap map[string]json2.Any, daemon_pid int) (i64, ?i64, ?i64, i64, ?i64, ?i64) {
+	mut d_rss := i64(0)
+	mut d_pss := i64(0)
+	mut d_uss := i64(0)
+	mut has_d_pss := false
+	mut has_d_uss := false
+	mut c_rss := i64(0)
+	mut c_pss := i64(0)
+	mut c_uss := i64(0)
+	mut has_c_pss := true
+	mut has_c_uss := true
+	mut saw_children := false
+
+	for p_any in (snap['processes'] or { json2.Any([]json2.Any{}) }).as_array() {
+		pm := p_any.as_map()
+		pid := (pm['pid'] or { json2.Any(0) }).int()
+		r_val := (pm['rss_kb'] or { json2.Any(0) }).i64()
+		pss_any := pm['pss_kb'] or { json2.Any(json2.Null{}) }
+		uss_any := pm['uss_kb'] or { json2.Any(json2.Null{}) }
+		if pid == daemon_pid {
+			d_rss += r_val
+			if !(pss_any is json2.Null) {
+				d_pss += pss_any.i64()
+				has_d_pss = true
+			}
+			if !(uss_any is json2.Null) {
+				d_uss += uss_any.i64()
+				has_d_uss = true
+			}
+		} else {
+			saw_children = true
+			c_rss += r_val
+			if pss_any is json2.Null {
+				has_c_pss = false
+			} else {
+				c_pss += pss_any.i64()
+			}
+			if uss_any is json2.Null {
+				has_c_uss = false
+			} else {
+				c_uss += uss_any.i64()
+			}
+		}
+	}
+	dp := if has_d_pss { ?i64(d_pss) } else { none }
+	du := if has_d_uss { ?i64(d_uss) } else { none }
+	cp := if saw_children && has_c_pss {
+		?i64(c_pss)
+	} else if !saw_children {
+		?i64(0)
+	} else {
+		none
+	}
+	cu := if saw_children && has_c_uss {
+		?i64(c_uss)
+	} else if !saw_children {
+		?i64(0)
+	} else {
+		none
+	}
+	return d_rss, dp, du, c_rss, cp, cu
+}
+
+pub fn measure_witty_server_client(witty_bin string, config_path string, work_dir string, env_info map[string]json2.Any, sweep_counts []int, sub_runs int, timeout_sec f64) map[string]json2.Any {
+	mut out := probe_witty_server_capabilities(witty_bin)
+	if witty_bin == '' || !os.is_file(witty_bin) {
+		out['status'] = json2.Any('skipped')
+		out['classification'] = json2.Any(Classification.skipped.code())
+		out['skip_reason'] = json2.Any('witty binary missing for server/client benchmark')
+		return out
+	}
+	if !(out['supports_server'] or { json2.Any(false) }).bool() {
+		return out
+	}
+
+	short_xr := os.join_path(os.temp_dir(), 'wxr_${os.getpid()}_${monotonic_now_ns() % 1000000}')
+	xcfg := os.join_path(work_dir, 'w_xcfg')
+	os.mkdir_all(short_xr) or {}
+	os.chmod(short_xr, 0o700) or {}
+	os.mkdir_all(xcfg) or {}
+	os.chmod(xcfg, 0o700) or {}
+	defer {
+		os.rmdir_all(short_xr) or {}
+	}
+
+	ipc_class := 'com.witty_terminal.bench_${os.getpid()}'
+	sock_path := os.join_path(short_xr, 'witty', '${ipc_class}.sock')
+	if os.exists(sock_path) {
+		os.rm(sock_path) or {}
+	}
+
+	target_paths := resolve_binary_and_libs(witty_bin)
+	if target_paths.len > 0 {
+		_ = drop_file_page_cache(target_paths)
+	}
+	sleep_bin := os.find_abs_path_of_executable('sleep') or { 'sleep' }
+
+	t_srv_0 := monotonic_now_ns()
+	mut srv := os.new_process(witty_bin)
+	srv.use_pgroup = true
+	srv.set_args(['--server', '--config-default-files=false', '--config-file=${config_path}',
+		'--class=${ipc_class}', '-e', '${shell_quote_arg(sleep_bin)} 600'])
+	mut srv_env := os.environ()
+	srv_env['XDG_RUNTIME_DIR'] = short_xr
+	srv_env['XDG_CONFIG_HOME'] = xcfg
+	srv.set_environment(srv_env)
+	srv.set_redirect_stdio()
+	mark_extra_fds_cloexec()
+	srv.run()
+	defer {
+		terminate_process_group(mut srv)
+		if os.exists(sock_path) {
+			os.rm(sock_path) or {}
+		}
+	}
+
+	sw_srv := time.new_stopwatch()
+	for srv.is_alive() && !os.exists(sock_path) && sw_srv.elapsed().seconds() < timeout_sec {
+		time.sleep(5 * time.millisecond)
+	}
+	if !srv.is_alive() || !os.exists(sock_path) {
+		err_out := srv.stderr_slurp()
+		out['status'] = json2.Any('failed')
+		out['classification'] = json2.Any(Classification.fail.code())
+		out['skip_reason'] = json2.Any('witty --server failed to bind ${sock_path}: ${err_out.trim_space()}')
+		return out
+	}
+	srv_init_ms := f64(monotonic_now_ns() - t_srv_0) / 1e6
+	daemon_idle := sample_process_tree(srv.pid, '', '/proc')
+	daemon_idle_rss := (daemon_idle['total_rss_kb'] or { json2.Any(0) }).i64()
+
+	clock_cmd := prepare_clock_helper(work_dir)
+	first_ms := measure_witty_client_once(witty_bin, ipc_class, short_xr, xcfg, clock_cmd,
+		os.join_path(work_dir, 'witty-first.txt'), timeout_sec) or {
+		out['status'] = json2.Any('failed')
+		out['classification'] = json2.Any(Classification.fail.code())
+		out['skip_reason'] = json2.Any(err.msg())
+		return out
+	}
+
+	mut sub_ms := []f64{}
+	for idx in 0 .. math.max(1, sub_runs) {
+		ms := measure_witty_client_once(witty_bin, ipc_class, short_xr, xcfg, clock_cmd,
+			os.join_path(work_dir, 'witty-sub-${idx}.txt'), timeout_sec) or {
+			out['status'] = json2.Any('failed')
+			out['classification'] = json2.Any(Classification.fail.code())
+			out['skip_reason'] = json2.Any(err.msg())
+			return out
+		}
+		sub_ms << ms
+	}
+
+	mut sweep := map[string]json2.Any{}
+	mut rep_total_rss := map[string]json2.Any{}
+	driver_cmd := prepare_self_driver_cmd(work_dir)
+	for n_win in sweep_counts {
+		wkey := '${n_win}'
+		safe, s_rsn := check_window_sweep_safety(n_win, env_info)
+		if !safe {
+			mut sw_entry := map[string]json2.Any{}
+			sw_entry['window_count'] = json2.Any(n_win)
+			sw_entry['status'] = json2.Any('blocked')
+			sw_entry['classification'] = json2.Any(Classification.blocked.code())
+			sw_entry['skip_reason'] = opt_str_any(s_rsn)
+			sweep[wkey] = json2.Any(sw_entry)
+			continue
+		}
+
+		sweep_dir := os.join_path(work_dir, 'witty_sweep_${n_win}')
+		os.mkdir_all(sweep_dir) or {}
+		mut spawn_lat := []f64{}
+		mut spawn_err := ?string(none)
+		mut launched := 0
+		for wi in 0 .. n_win {
+			win_dir := os.join_path(sweep_dir, 'w${wi}')
+			os.mkdir_all(win_dir) or {}
+			ready_f := os.join_path(win_dir, 'idle_power.ready')
+			mut c_args := ['+new-window', '--class=${ipc_class}', '-e']
+			c_args << driver_cmd
+			c_args << ['--internal-pty-idle', win_dir, '150']
+			t_w := time.new_stopwatch()
+			mut cp := os.new_process(witty_bin)
+			cp.use_pgroup = true
+			cp.set_args(c_args)
+			cp.set_environment(srv_env)
+			cp.set_redirect_stdio()
+			mark_extra_fds_cloexec()
+			cp.run()
+			for cp.is_alive() && t_w.elapsed().seconds() < 10.0 {
+				time.sleep(2 * time.millisecond)
+			}
+			if cp.is_alive() {
+				terminate_process_group(mut cp)
+				spawn_err = 'witty +new-window timed out at window ${wi}/${n_win}'
+				break
+			}
+			cp.wait()
+			crc := cp.code
+			cp.close()
+			if crc != 0 {
+				spawn_err = 'witty +new-window exited ${crc} at window ${wi}/${n_win}'
+				break
+			}
+			launched++
+			for !os.exists(ready_f) && t_w.elapsed().seconds() < 15.0 {
+				time.sleep(10 * time.millisecond)
+			}
+			spawn_lat << f64(t_w.elapsed().microseconds()) / 1000.0
+			if !os.exists(ready_f) {
+				spawn_err = 'witty window ${wi}/${n_win} failed to reach ready state'
+				break
+			}
+		}
+
+		time.sleep(200 * time.millisecond)
+		tree_snap := sample_process_tree(srv.pid, '', '/proc')
+		for wi in 0 .. launched {
+			os.write_file(os.join_path(sweep_dir, 'w${wi}', 'idle_power.done'), 'done\n') or {}
+		}
+		time.sleep(150 * time.millisecond)
+
+		if se := spawn_err {
+			mut sw_entry := map[string]json2.Any{}
+			sw_entry['window_count'] = json2.Any(n_win)
+			sw_entry['status'] = json2.Any('failed')
+			sw_entry['classification'] = json2.Any(Classification.fail.code())
+			sw_entry['skip_reason'] = json2.Any(se)
+			sweep[wkey] = json2.Any(sw_entry)
+			continue
+		}
+
+		d_rss, d_pss, d_uss, c_rss, c_pss, c_uss := split_tree_daemon_vs_children(tree_snap,
+			srv.pid)
+		tot_rss := d_rss + c_rss
+		marg_rss := f64(tot_rss - daemon_idle_rss) / f64(n_win)
+		mut tot_pss := ?i64(none)
+		if dp := d_pss {
+			if cp := c_pss {
+				tot_pss = dp + cp
+			}
+		}
+		mut tot_uss := ?i64(none)
+		if du := d_uss {
+			if cu := c_uss {
+				tot_uss = du + cu
+			}
+		}
+
+		mut rss_breakdown := map[string]json2.Any{}
+		rss_breakdown['daemon_rss_kb'] = json2.Any(d_rss)
+		rss_breakdown['daemon_rss_mib'] = json2.Any(round3(f64(d_rss) / 1024.0))
+		rss_breakdown['daemon_pss_kb'] = opt_i64_any(d_pss)
+		rss_breakdown['daemon_pss_mib'] = if dp := d_pss {
+			json2.Any(round3(f64(dp) / 1024.0))
+		} else {
+			json2.Any(json2.Null{})
+		}
+		rss_breakdown['daemon_uss_kb'] = opt_i64_any(d_uss)
+		rss_breakdown['daemon_uss_mib'] = if du := d_uss {
+			json2.Any(round3(f64(du) / 1024.0))
+		} else {
+			json2.Any(json2.Null{})
+		}
+		rss_breakdown['clients_rss_kb'] = json2.Any(c_rss)
+		rss_breakdown['clients_rss_mib'] = json2.Any(round3(f64(c_rss) / 1024.0))
+		rss_breakdown['clients_pss_kb'] = opt_i64_any(c_pss)
+		rss_breakdown['clients_pss_mib'] = if cp := c_pss {
+			json2.Any(round3(f64(cp) / 1024.0))
+		} else {
+			json2.Any(json2.Null{})
+		}
+		rss_breakdown['clients_uss_kb'] = opt_i64_any(c_uss)
+		rss_breakdown['clients_uss_mib'] = if cu := c_uss {
+			json2.Any(round3(f64(cu) / 1024.0))
+		} else {
+			json2.Any(json2.Null{})
+		}
+		rss_breakdown['total_rss_kb'] = json2.Any(tot_rss)
+		rss_breakdown['total_rss_mib'] = json2.Any(round3(f64(tot_rss) / 1024.0))
+		rss_breakdown['total_pss_kb'] = opt_i64_any(tot_pss)
+		rss_breakdown['total_pss_mib'] = if tp := tot_pss {
+			json2.Any(round3(f64(tp) / 1024.0))
+		} else {
+			json2.Any(json2.Null{})
+		}
+		rss_breakdown['total_uss_kb'] = opt_i64_any(tot_uss)
+		rss_breakdown['total_uss_mib'] = if tu := tot_uss {
+			json2.Any(round3(f64(tu) / 1024.0))
+		} else {
+			json2.Any(json2.Null{})
+		}
+		rss_breakdown['amortized_marginal_rss_kb'] = json2.Any(round3(marg_rss))
+		rss_breakdown['amortized_marginal_rss_mib'] = json2.Any(round3(marg_rss / 1024.0))
+
+		if rep_total_rss.len == 0 || n_win == 1 {
+			rep_total_rss = rss_breakdown.clone()
+		}
+		mut sw_entry := map[string]json2.Any{}
+		sw_entry['window_count'] = json2.Any(n_win)
+		sw_entry['status'] = json2.Any('ok')
+		sw_entry['classification'] = json2.Any(Classification.pass.code())
+		sw_entry['server_total_rss'] = json2.Any(rss_breakdown)
+		sw_entry['spawn_latency'] = summarize_ms(spawn_lat).to_any()
+		sweep[wkey] = json2.Any(sw_entry)
+	}
+
+	out['status'] = json2.Any('ok')
+	out['classification'] = json2.Any(Classification.pass.code())
+	out['server_binary'] = json2.Any(witty_bin)
+	out['client_binary'] = json2.Any(witty_bin)
+	out['ipc_class'] = json2.Any(ipc_class)
+	out['server_cold_init'] = summarize_ms([srv_init_ms]).to_any()
+	out['client_first_window'] = summarize_ms([first_ms]).to_any()
+	out['client_subsequent_window'] = summarize_ms(sub_ms).to_any()
+	out['server_total_rss'] = json2.Any(rep_total_rss)
+	out['window_scalability_sweep'] = json2.Any(sweep)
+	return out
+}
+
 fn run_cmd_wait_exit(argv []string) int {
 	if argv.len == 0 {
 		return 1
@@ -2554,8 +2929,10 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		status:         'not_run'
 		classification: Classification.not_run.code()
 	}
+	extra_dirs := if comp_bin_dir != '' { [comp_bin_dir] } else { []string{} }
 	if !cfg.probe_only && cfg.wayland_backend !in ['', 'none'] {
-		wl_session = start_headless_wayland_session(work_dir, cfg.wayland_backend)
+		wl_session = start_headless_wayland_session_with_dirs(work_dir, cfg.wayland_backend,
+			extra_dirs)
 	}
 
 	mut xvnc_session := XvncSession{
@@ -2563,13 +2940,13 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		classification: Classification.not_run.code()
 	}
 	if !cfg.probe_only && cfg.x11_backend !in ['', 'none'] {
-		xvnc_session = start_xvnc_session(cfg.x11_backend)
+		xvnc_session = start_xvnc_session_with_dirs(cfg.x11_backend, extra_dirs)
 	}
 
 	wl_active := wl_session.status == 'ok'
 	xvnc_active := xvnc_session.status == 'ok'
-	unset_disp_keys, set_disp_kv := build_display_isolation_env(wl_active, wl_session.env_overrides,
-		xvnc_active, xvnc_session.display_name)
+	unset_disp_keys, set_disp_kv := build_x11_wayland_isolation_env(wl_active, wl_session.env_overrides,
+		xvnc_active, xvnc_session.display_name, xvnc_session.backend)
 	mut saved_disp_env := map[string]?string{}
 	for k in unset_disp_keys {
 		saved_disp_env[k] = os.getenv_opt(k)
@@ -2603,6 +2980,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		collect_environment(
 			build_flags:     cfg.build_flags
 			sample_sizes:    sample_sizes
+			extra_bin_dirs:  extra_dirs
 			witty_repo_dir:  cfg.witty_repo_dir
 			witty_commit:    cfg.witty_commit
 			witty_git_dirty: cfg.witty_git_dirty
@@ -3115,7 +3493,14 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 				entry['warm_standalone'] = swarm
 				if tid == 'witty' {
 					wbin := ad.binary_path or { '' }
-					entry['server_client'] = json2.Any(probe_witty_server_capabilities(wbin))
+					wcaps := probe_witty_server_capabilities(wbin)
+					if (wcaps['supports_server'] or { json2.Any(false) }).bool() {
+						entry['server_client'] = json2.Any(measure_witty_server_client(wbin,
+							configs[tid], work_dir, env_info, cfg.window_sweep_counts,
+							math.max(1, cfg.runs), 30.0))
+					} else {
+						entry['server_client'] = json2.Any(wcaps)
+					}
 				} else {
 					entry['server_client'] = json2.Any(json2.Null{})
 				}
@@ -3232,6 +3617,9 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 	xvnc_meta['requested_backend'] = json2.Any(cfg.x11_backend)
 	xvnc_meta['status'] = json2.Any(xvnc_session.status)
 	xvnc_meta['classification'] = json2.Any(xvnc_session.classification)
+	if xvnc_session.backend != '' {
+		xvnc_meta['backend'] = json2.Any(xvnc_session.backend)
+	}
 	if xvnc_session.server_bin != '' {
 		xvnc_meta['server_bin'] = json2.Any(xvnc_session.server_bin)
 	}
