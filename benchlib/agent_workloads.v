@@ -175,7 +175,7 @@ pub fn probe_witty_agent_capabilities(witty_bin ?string) map[string]json2.Any {
 	if !has_headless && !has_agent && !has_session {
 		m['status'] = json2.Any('unsupported')
 		m['classification'] = json2.Any(Classification.unsupported.code())
-		m['reason'] = json2.Any('witty binary does not expose --headless, --agent, or session yet (Wave-3 target)')
+		m['reason'] = json2.Any('witty binary does not expose --headless, --agent, or session yet')
 	} else {
 		m['status'] = json2.Any('not_run')
 		m['classification'] = json2.Any(Classification.not_run.code())

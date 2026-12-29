@@ -68,7 +68,7 @@ Every published result in this repository adheres to strict reproducibility and 
   Compares 9 observation modes (`A_screenshot` through `I_hybrid`) across 8 fixture workloads,
   separating exact measured embedded byte-level BPE text tokens (`is_estimated: false`) from
   estimated vision tile token costs (`is_estimated: true`), and gating live `witty --headless` /
-  `--agent` / `session` runs until Wave-3 CLI flags land.
+  `--agent` / `session` runs until the target `witty` binary exposes headless and agent CLI flags.
 
 ## Repository Layout
 

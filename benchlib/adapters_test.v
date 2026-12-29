@@ -216,7 +216,7 @@ fn test_scrollback_and_window_sweep_safety_gates() {
 		assert (tier_entry['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
 	}
 
-	// Verify witty Wave-3 capability probe (--server/--headless/--agent/session/--screenshot)
+	// Verify witty server and headless/agent capability probe (--server/--headless/--agent/session/--screenshot)
 	wcaps_absent := probe_witty_server_capabilities(mock_wb)
 	assert (wcaps_absent['supports_headless'] or { json2.Any(true) }).bool() == false
 	assert (wcaps_absent['headless_agent_classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'

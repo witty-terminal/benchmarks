@@ -16,7 +16,7 @@ Deterministic AI-agent observation benchmark fixtures and observation-mode taxon
 
 ## Witty Live Agent Mode Gating
 
-`agent_workloads.vsh` probes the configured `witty` binary (`--help`) for `--headless`, `--agent`, and `session` subcommands. Until Wave-3 CLI lands those capabilities, live Witty execution entries record `UNSUPPORTED` or `NOT_RUN` cleanly without fabricating execution timings.
+`agent_workloads.vsh` probes the configured `witty` binary (`--help`) for `--headless`, `--agent`, and `session` subcommands. When those headless and agent capabilities are absent, live Witty execution entries record `UNSUPPORTED` or `NOT_RUN` cleanly without fabricating execution timings.
 
 ## Fixture Workloads (`fixtures/*.json`)
 
