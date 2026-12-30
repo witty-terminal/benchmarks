@@ -279,6 +279,12 @@ pub fn (a &TerminalAdapter) build_config(work_dir string, cols int, rows int, sc
 		].join('\n'))!
 		return cfg
 	}
+	if a.terminal_id == 'st' {
+		// Vanilla suckless st has no runtime config file and omits built-in scrollback.
+		cfg := os.join_path(work_dir, 'st-${scrollback_lines}.conf')
+		os.write_file(cfg, 'geometry=${cols}x${rows}\n')!
+		return cfg
+	}
 	if a.terminal_id == 'rio' {
 		rio_dir := os.join_path(work_dir, 'rio_cfg_${scrollback_lines}')
 		os.mkdir_all(rio_dir)!
@@ -368,6 +374,19 @@ pub fn (a &TerminalAdapter) build_launch_cmd(child_cmd []string, config_path str
 			}
 		}
 		mut cmd := [exe, '-geometry', geom, '-sl', sl, '+bc', '-e']
+		cmd << child_cmd
+		return cmd
+	}
+	if a.terminal_id == 'st' {
+		mut geom := '120x40'
+		if txt := os.read_file(config_path) {
+			for line in txt.split_into_lines() {
+				if line.starts_with('geometry=') {
+					geom = line.all_after('=').trim_space()
+				}
+			}
+		}
+		mut cmd := [exe, '-g', geom, '-e']
 		cmd << child_cmd
 		return cmd
 	}
@@ -568,6 +587,7 @@ pub fn measure_linux_system_package(binary_path string, terminal_id string, raw_
 pub fn version_probe_args(terminal_id string) []string {
 	return match terminal_id {
 		'xterm' { ['-version'] }
+		'st' { ['-v'] }
 		'tmux' { ['-V'] }
 		else { ['--version'] }
 	}
@@ -640,14 +660,15 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		plat = 'windows'
 	}
 	display_names := {
-		'witty':     'Witty'
-		'ghostty':   'Ghostty'
-		'kitty':     'Kitty'
-		'alacritty': 'Alacritty'
+		'witty':      'Witty'
+		'ghostty':    'Ghostty'
+		'kitty':      'Kitty'
+		'alacritty':  'Alacritty'
 		'wezterm':    'WezTerm'
 		'foot':       'Foot'
 		'footclient': 'Foot Client'
 		'xterm':      'XTerm'
+		'st':         'Suckless st'
 		'rio':        'Rio'
 		'tmux':       'tmux'
 	}
@@ -660,6 +681,7 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		'foot':       'foot'
 		'footclient': 'footclient'
 		'xterm':      'xterm'
+		'st':         'st'
 		'rio':        'Rio'
 		'tmux':       'tmux'
 	}
@@ -672,6 +694,7 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 		'foot':       'foot'
 		'footclient': 'footclient'
 		'xterm':      'xterm'
+		'st':         'st'
 		'rio':        'rio'
 		'tmux':       'tmux'
 	}
@@ -722,6 +745,8 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 			os.is_dir(p.competitor_bin_dir) {
 			lookup_names := if plat == 'windows' {
 				['${terminal_id}.exe', terminal_id]
+			} else if terminal_id == 'st' {
+				['st', 'stterm']
 			} else {
 				[terminal_id]
 			}
@@ -760,11 +785,18 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 				if found == none {
 					found = wf(terminal_id)
 				}
+				if found == none && terminal_id == 'st' {
+					found = wf('stterm')
+				}
 			} else {
 				if f := os.find_abs_path_of_executable(lookup_name) {
 					found = f
 				} else if f2 := os.find_abs_path_of_executable(terminal_id) {
 					found = f2
+				} else if terminal_id == 'st' {
+					if f3 := os.find_abs_path_of_executable('stterm') {
+						found = f3
+					}
 				}
 			}
 			if f_path := found {
@@ -779,6 +811,8 @@ pub fn discover_terminal(terminal_id string, p DiscoverParams) TerminalAdapter {
 			'${terminal_id} is a Linux Wayland-only terminal emulator'
 		} else if terminal_id == 'xterm' && plat == 'windows' {
 			'xterm requires an X11 display server (unsupported on Windows)'
+		} else if terminal_id == 'st' && plat == 'windows' {
+			'suckless st requires an X11 display server (unsupported on Windows)'
 		} else if terminal_id == 'tmux' && plat == 'windows' {
 			'tmux requires a POSIX PTY environment (unsupported on native Windows)'
 		} else {
@@ -834,13 +868,13 @@ pub fn check_display_compatibility(terminal_id string, plat_key string, display 
 			return false, 'unsupported', Classification.unsupported.code(), '${terminal_id} requires a Wayland compositor (WAYLAND_DISPLAY unset; current display kind=${kind})'
 		}
 	}
-	if terminal_id == 'xterm' {
+	if terminal_id in ['xterm', 'st'] {
 		if plat_key == 'windows' {
-			return false, 'unsupported', Classification.unsupported.code(), 'xterm requires X11 (unsupported on Windows)'
+			return false, 'unsupported', Classification.unsupported.code(), '${terminal_id} requires X11 (unsupported on Windows)'
 		}
 		x11_disp := display['display'] or { json2.Any(json2.Null{}) }
 		if x11_disp is json2.Null || x11_disp.str() == '' {
-			return false, 'unsupported', Classification.unsupported.code(), 'xterm requires an X11 or XWayland DISPLAY'
+			return false, 'unsupported', Classification.unsupported.code(), '${terminal_id} requires an X11 or XWayland DISPLAY'
 		}
 	}
 	if terminal_id == 'tmux' {
@@ -857,7 +891,7 @@ pub fn resolve_architecture_category(terminal_id string, plat_key string, displa
 		return 'server_client'
 	}
 	be := (display['display_backend'] or { json2.Any('') }).str()
-	if terminal_id == 'xterm' {
+	if terminal_id in ['xterm', 'st'] {
 		if be in ['xvfb', 'xvnc', 'xwayland'] {
 			return be
 		}
@@ -1561,6 +1595,15 @@ pub fn measure_terminal_scrollback_scaling(adapter &TerminalAdapter, work_dir st
 			results[key] = json2.Any(entry)
 			continue
 		}
+		if adapter.terminal_id == 'st' {
+			mut entry := map[string]json2.Any{}
+			entry['lines'] = json2.Any(lines)
+			entry['status'] = json2.Any('unsupported')
+			entry['classification'] = json2.Any(Classification.unsupported.code())
+			entry['skip_reason'] = json2.Any('suckless st intentionally omits built-in scrollback without patches or tmux')
+			results[key] = json2.Any(entry)
+			continue
+		}
 		if adapter.terminal_id == 'alacritty' && lines > 100_000 {
 			mut entry := map[string]json2.Any{}
 			entry['lines'] = json2.Any(lines)
@@ -2170,15 +2213,26 @@ pub fn measure_foot_server_client(foot_bin string, footclient_bin string, config
 	return out
 }
 
-fn measure_witty_client_once(witty_bin string, ipc_class string, xdg_runtime string, xdg_config string, clock_cmd []string, sentinel string, timeout_sec f64) !f64 {
+fn measure_witty_client_once(witty_bin string, wittyclient_bin string, sock_path string, use_socket_flag bool, ipc_class string, xdg_runtime string, xdg_config string, clock_cmd []string, sentinel string, timeout_sec f64) !f64 {
 	if os.exists(sentinel) {
 		os.rm(sentinel) or {}
 	}
-	mut args := ['+new-window', '--class=${ipc_class}', '-e']
+	use_wittyclient := wittyclient_bin != '' && os.is_file(wittyclient_bin)
+	exec_bin := if use_wittyclient { wittyclient_bin } else { witty_bin }
+	mut args := []string{}
+	if !use_wittyclient {
+		args << '+new-window'
+	}
+	if use_socket_flag && sock_path != '' {
+		args << '--socket=${sock_path}'
+	}
+	args << '--class=${ipc_class}'
+	args << '-e'
 	args << clock_cmd
 	args << sentinel
+	client_label := if use_wittyclient { 'wittyclient' } else { 'witty +new-window' }
 	t0_ns := monotonic_now_ns()
-	mut p := os.new_process(witty_bin)
+	mut p := os.new_process(exec_bin)
 	p.use_pgroup = true
 	p.set_args(args)
 	mut env := os.environ()
@@ -2199,20 +2253,20 @@ fn measure_witty_client_once(witty_bin string, ipc_class string, xdg_runtime str
 	}
 	if timed_out {
 		terminate_process_group(mut p)
-		return error('witty +new-window client timed out after ${timeout_sec}s')
+		return error('${client_label} client timed out after ${timeout_sec}s')
 	}
 	err_txt := p.stderr_slurp()
 	p.wait()
 	rc := p.code
 	p.close()
 	if rc != 0 {
-		return error('witty +new-window exited ${rc}: ${err_txt.trim_space()}')
+		return error('${client_label} exited ${rc}: ${err_txt.trim_space()}')
 	}
 	for !os.exists(sentinel) && sw.elapsed().seconds() < timeout_sec {
 		time.sleep(2 * time.millisecond)
 	}
 	if !os.exists(sentinel) {
-		return error('witty +new-window child failed to emit ready sentinel ${sentinel}')
+		return error('${client_label} child failed to emit ready sentinel ${sentinel}')
 	}
 	t_exit_ns := monotonic_now_ns()
 	mut ready_ms := f64(t_exit_ns - t0_ns) / 1e6
@@ -2290,6 +2344,11 @@ fn split_tree_daemon_vs_children(snap map[string]json2.Any, daemon_pid int) (i64
 }
 
 pub fn measure_witty_server_client(witty_bin string, config_path string, work_dir string, env_info map[string]json2.Any, sweep_counts []int, sub_runs int, timeout_sec f64) map[string]json2.Any {
+	return measure_witty_server_client_with_client(witty_bin, '', config_path, work_dir,
+		env_info, sweep_counts, sub_runs, timeout_sec)
+}
+
+pub fn measure_witty_server_client_with_client(witty_bin string, wittyclient_bin string, config_path string, work_dir string, env_info map[string]json2.Any, sweep_counts []int, sub_runs int, timeout_sec f64) map[string]json2.Any {
 	mut out := probe_witty_server_capabilities(witty_bin)
 	if witty_bin == '' || !os.is_file(witty_bin) {
 		out['status'] = json2.Any('skipped')
@@ -2300,6 +2359,8 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 	if !(out['supports_server'] or { json2.Any(false) }).bool() {
 		return out
 	}
+	supports_socket := (out['supports_socket'] or { json2.Any(false) }).bool()
+	use_wittyclient := wittyclient_bin != '' && os.is_file(wittyclient_bin)
 
 	short_xr := os.join_path(os.temp_dir(), 'wxr_${os.getpid()}_${monotonic_now_ns() % 1000000}')
 	xcfg := os.join_path(work_dir, 'w_xcfg')
@@ -2313,6 +2374,8 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 
 	ipc_class := 'com.witty_terminal.bench_${os.getpid()}'
 	sock_path := os.join_path(short_xr, 'witty', '${ipc_class}.sock')
+	os.mkdir_all(os.dir(sock_path)) or {}
+	os.chmod(os.dir(sock_path), 0o700) or {}
 	if os.exists(sock_path) {
 		os.rm(sock_path) or {}
 	}
@@ -2326,8 +2389,16 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 	t_srv_0 := monotonic_now_ns()
 	mut srv := os.new_process(witty_bin)
 	srv.use_pgroup = true
-	srv.set_args(['--server', '--config-default-files=false', '--config-file=${config_path}',
-		'--class=${ipc_class}', '-e', '${shell_quote_arg(sleep_bin)} 3600'])
+	mut srv_args := ['--server']
+	if supports_socket {
+		srv_args << '--socket=${sock_path}'
+	}
+	srv_args << ['--config-default-files=false', '--config-file=${config_path}',
+		'--class=${ipc_class}']
+	if !supports_socket {
+		srv_args << ['-e', '${shell_quote_arg(sleep_bin)} 3600']
+	}
+	srv.set_args(srv_args)
 	mut srv_env := os.environ()
 	srv_env['XDG_RUNTIME_DIR'] = short_xr
 	srv_env['XDG_CONFIG_HOME'] = xcfg
@@ -2358,8 +2429,9 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 	daemon_idle_rss := (daemon_idle['total_rss_kb'] or { json2.Any(0) }).i64()
 
 	clock_cmd := prepare_clock_helper(work_dir)
-	first_ms := measure_witty_client_once(witty_bin, ipc_class, short_xr, xcfg, clock_cmd,
-		os.join_path(work_dir, 'witty-first.txt'), timeout_sec) or {
+	first_ms := measure_witty_client_once(witty_bin, wittyclient_bin, sock_path, supports_socket,
+		ipc_class, short_xr, xcfg, clock_cmd, os.join_path(work_dir, 'witty-first.txt'),
+		timeout_sec) or {
 		out['status'] = json2.Any('failed')
 		out['classification'] = json2.Any(Classification.fail.code())
 		out['skip_reason'] = json2.Any(err.msg())
@@ -2368,8 +2440,9 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 
 	mut sub_ms := []f64{}
 	for idx in 0 .. math.max(1, sub_runs) {
-		ms := measure_witty_client_once(witty_bin, ipc_class, short_xr, xcfg, clock_cmd,
-			os.join_path(work_dir, 'witty-sub-${idx}.txt'), timeout_sec) or {
+		ms := measure_witty_client_once(witty_bin, wittyclient_bin, sock_path, supports_socket,
+			ipc_class, short_xr, xcfg, clock_cmd, os.join_path(work_dir, 'witty-sub-${idx}.txt'),
+			timeout_sec) or {
 			out['status'] = json2.Any('failed')
 			out['classification'] = json2.Any(Classification.fail.code())
 			out['skip_reason'] = json2.Any(err.msg())
@@ -2403,11 +2476,21 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 			win_dir := os.join_path(sweep_dir, 'w${wi}')
 			os.mkdir_all(win_dir) or {}
 			ready_f := os.join_path(win_dir, 'idle_power.ready')
-			mut c_args := ['+new-window', '--class=${ipc_class}', '-e']
+			mut c_args := []string{}
+			if !use_wittyclient {
+				c_args << '+new-window'
+			}
+			if supports_socket {
+				c_args << '--socket=${sock_path}'
+			}
+			c_args << '--class=${ipc_class}'
+			c_args << '-e'
 			c_args << driver_cmd
 			c_args << ['--internal-pty-idle', win_dir, '150']
+			c_exec := if use_wittyclient { wittyclient_bin } else { witty_bin }
+			c_label := if use_wittyclient { 'wittyclient' } else { 'witty +new-window' }
 			t_w := time.new_stopwatch()
-			mut cp := os.new_process(witty_bin)
+			mut cp := os.new_process(c_exec)
 			cp.use_pgroup = true
 			cp.set_args(c_args)
 			cp.set_environment(srv_env)
@@ -2419,14 +2502,14 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 			}
 			if cp.is_alive() {
 				terminate_process_group(mut cp)
-				spawn_err = 'witty +new-window timed out at window ${wi}/${n_win}'
+				spawn_err = '${c_label} timed out at window ${wi}/${n_win}'
 				break
 			}
 			cp.wait()
 			crc := cp.code
 			cp.close()
 			if crc != 0 {
-				spawn_err = 'witty +new-window exited ${crc} at window ${wi}/${n_win}'
+				spawn_err = '${c_label} exited ${crc} at window ${wi}/${n_win}'
 				break
 			}
 			launched++
@@ -2535,7 +2618,8 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 	out['status'] = json2.Any('ok')
 	out['classification'] = json2.Any(Classification.pass.code())
 	out['server_binary'] = json2.Any(witty_bin)
-	out['client_binary'] = json2.Any(witty_bin)
+	out['client_binary'] = json2.Any(if use_wittyclient { wittyclient_bin } else { witty_bin })
+	out['client_mode'] = json2.Any(if use_wittyclient { 'wittyclient' } else { 'witty +new-window' })
 	out['ipc_class'] = json2.Any(ipc_class)
 	out['server_cold_init'] = summarize_ms([srv_init_ms]).to_any()
 	out['client_first_window'] = summarize_ms([first_ms]).to_any()
@@ -2836,7 +2920,18 @@ pub fn probe_witty_server_capabilities(witty_bin string) map[string]json2.Any {
 	}
 	_, output := run_cmd_capture([witty_bin, '--help'])
 	txt := output.to_lower()
-	has_srv := txt.contains('--server')
+	mut has_srv := txt.contains('--server')
+	mut has_socket := false
+	if !has_srv {
+		_, sock_out := run_cmd_capture([witty_bin, '--socket='])
+		if sock_out.to_lower().contains('--socket requires a non-empty path') {
+			has_srv = true
+			has_socket = true
+		}
+	} else {
+		_, sock_out := run_cmd_capture([witty_bin, '--socket='])
+		has_socket = sock_out.to_lower().contains('--socket requires a non-empty path')
+	}
 	has_nw := txt.contains('+new-window') || txt.contains('new-window')
 	has_headless := txt.contains('--headless')
 	has_agent := txt.contains('--agent')
@@ -2849,6 +2944,7 @@ pub fn probe_witty_server_capabilities(witty_bin string) map[string]json2.Any {
 		Classification.unsupported.code()
 	})
 	out['supports_server'] = json2.Any(has_srv)
+	out['supports_socket'] = json2.Any(has_socket)
 	out['supports_new_window'] = json2.Any(has_nw)
 	out['supports_headless'] = json2.Any(has_headless)
 	out['supports_agent'] = json2.Any(has_agent)
@@ -2891,6 +2987,7 @@ pub:
 	skip_scrollback_scaling   bool
 	skip_frame_pacing         bool
 	witty_bin                 string
+	wittyclient_bin           string
 	witty_prefix              string
 	witty_tarball             string
 	witty_bench_bin           string
@@ -2904,6 +3001,7 @@ pub:
 	foot_bin                  string
 	footclient_bin            string
 	xterm_bin                 string
+	st_bin                    string
 	rio_bin                   string
 	tmux_bin                  string
 	witty_repo                string = 'witty-terminal/witty'
@@ -3026,6 +3124,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		'foot':       cfg.foot_bin
 		'footclient': cfg.footclient_bin
 		'xterm':      cfg.xterm_bin
+		'st':         cfg.st_bin
 		'rio':        cfg.rio_bin
 		'tmux':       cfg.tmux_bin
 	}
@@ -3086,7 +3185,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 		)
 		adapters[tid] = ad
 		if ad.binary_path == none {
-			is_plat_unsupported := (plat_key == 'windows' && tid in ['ghostty', 'kitty', 'foot', 'footclient', 'xterm', 'tmux']) ||
+			is_plat_unsupported := (plat_key == 'windows' && tid in ['ghostty', 'kitty', 'foot', 'footclient', 'xterm', 'st', 'tmux']) ||
 				(plat_key != 'linux' && tid in ['foot', 'footclient'])
 			st := if is_plat_unsupported { 'unsupported' } else { 'skipped' }
 			cls := if is_plat_unsupported {
@@ -3523,10 +3622,15 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 					wbin := ad.binary_path or { '' }
 					wcaps := probe_witty_server_capabilities(wbin)
 					if (wcaps['supports_server'] or { json2.Any(false) }).bool() {
-						eprintln('[bench] witty: measuring witty --server/+new-window (sweeps=${cfg.window_sweep_counts})')
-						entry['server_client'] = json2.Any(measure_witty_server_client(wbin,
-							configs[tid], work_dir, env_info, cfg.window_sweep_counts,
-							math.max(1, cfg.runs), 30.0))
+						client_desc := if cfg.wittyclient_bin != '' && os.is_file(cfg.wittyclient_bin) {
+							'wittyclient'
+						} else {
+							'+new-window'
+						}
+						eprintln('[bench] witty: measuring witty --server/${client_desc} (sweeps=${cfg.window_sweep_counts})')
+						entry['server_client'] = json2.Any(measure_witty_server_client_with_client(wbin,
+							cfg.wittyclient_bin, configs[tid], work_dir, env_info,
+							cfg.window_sweep_counts, math.max(1, cfg.runs), 30.0))
 					} else {
 						entry['server_client'] = json2.Any(wcaps)
 					}

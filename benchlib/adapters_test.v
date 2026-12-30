@@ -40,6 +40,7 @@ fn test_terminal_adapters_configs_and_commands() {
 		'foot':       os.join_path(tmp, 'foot')
 		'footclient': os.join_path(tmp, 'footclient')
 		'xterm':      os.join_path(tmp, 'xterm')
+		'st':         os.join_path(tmp, 'st')
 		'rio':        os.join_path(tmp, 'rio')
 		'tmux':       os.join_path(tmp, 'tmux')
 	}
@@ -48,7 +49,7 @@ fn test_terminal_adapters_configs_and_commands() {
 		os.chmod(bpath, 0o755) or { assert false }
 	}
 
-	assert terminal_order.len == 10
+	assert terminal_order.len == 11
 	for tid in terminal_order {
 		ad := discover_terminal(tid, explicit_bin: fake_bins[tid])
 		assert (ad.binary_path or { '' }) != ''
@@ -486,4 +487,131 @@ exit 0
 	if host_platform_key() == 'linux' {
 		assert !(tot_rss['total_uss_kb'] or { json2.Any(json2.Null{}) } is json2.Null)
 	}
+}
+
+fn test_suckless_st_adapter_and_unsupported_scrollback() {
+	tmp := os.join_path(os.temp_dir(), 'bench_st_${os.getpid()}')
+	comp_dir := os.join_path(tmp, 'bin')
+	os.mkdir_all(comp_dir) or { assert false }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	fake_stterm := os.join_path(comp_dir, 'stterm')
+	os.write_file(fake_stterm, '#!/bin/sh\nif [ "$1" = "-v" ]; then echo "st 0.9.2" >&2; exit 0; fi\nexit 1\n') or {
+		assert false
+	}
+	os.chmod(fake_stterm, 0o755) or { assert false }
+
+	st_ad := discover_terminal('st', competitor_bin_dir: comp_dir, platform_name: 'linux')
+	assert (st_ad.binary_path or { '' }) == os.real_path(fake_stterm)
+	assert (st_ad.version or { '' }).contains('st 0.9.2')
+	assert version_probe_args('st') == ['-v']
+
+	cfg := st_ad.build_config(tmp, 120, 40, 100_000) or {
+		assert false
+		return
+	}
+	cmd := st_ad.build_launch_cmd(['/bin/true'], cfg, 'linux') or {
+		assert false
+		return
+	}
+	assert cmd[1] == '-g'
+	assert cmd[2] == '120x40'
+	assert cmd[3] == '-e'
+	assert cmd[4] == '/bin/true'
+
+	wl_disp := {
+		'kind':                 json2.Any('wayland')
+		'gui_window_available': json2.Any(true)
+		'display':              json2.Any(json2.Null{})
+	}
+	ok_wl, _, cls_wl, _ := check_display_compatibility('st', 'linux', wl_disp)
+	assert !ok_wl
+	assert cls_wl == 'UNSUPPORTED'
+
+	x11_disp := {
+		'kind':                 json2.Any('x11')
+		'gui_window_available': json2.Any(true)
+		'display':              json2.Any(':99')
+		'display_backend':      json2.Any('xvfb')
+	}
+	ok_x11, _, _, _ := check_display_compatibility('st', 'linux', x11_disp)
+	assert ok_x11
+	assert resolve_architecture_category('st', 'linux', x11_disp) == 'xvfb'
+
+	env_info := {
+		'cgroup': json2.Any({
+			'pids_max':         json2.Any('512')
+			'memory_max_bytes': json2.Any(i64(6) * 1024 * 1024 * 1024)
+		})
+		'ram_available_bytes': json2.Any(i64(8) * 1024 * 1024 * 1024)
+	}
+	sb := measure_terminal_scrollback_scaling(&st_ad, tmp, env_info, [1_000, 100_000, 1_000_000],
+		120, 40, 20260401, 50)
+	for k in ['1000', '100000', '1000000'] {
+		entry := (sb[k] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		assert (entry['classification'] or { json2.Any('') }).str() == 'UNSUPPORTED'
+		assert (entry['skip_reason'] or { json2.Any('') }).str().contains('scrollback')
+	}
+}
+
+fn test_witty_socket_probe_and_wittyclient_dispatch() {
+	tmp := os.join_path(os.temp_dir(), 'bench_witty_wc_${os.getpid()}')
+	os.mkdir_all(tmp) or { assert false }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	cfg := os.join_path(tmp, 'witty.cfg')
+	os.write_file(cfg, 'shell-integration = none\n') or { assert false }
+
+	mock_srv := os.join_path(tmp, 'witty_0014')
+	srv_script := r'#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "witty +new-window --headless --agent session --screenshot"
+  exit 0
+fi
+if [ "$1" = "--socket=" ]; then
+  echo "Witty: --socket requires a non-empty path" >&2
+  exit 1
+fi
+if [ "$1" = "--server" ]; then
+  sock=""
+  for a in "$@"; do case "$a" in --socket=*) sock="${a#--socket=}";; esac; done
+  mkdir -p "$(dirname "$sock")"
+  : > "$sock"
+  trap "rm -f $sock; exit 0" TERM INT
+  while [ -e "$sock" ]; do sleep 0.05; done
+  exit 0
+fi
+exit 1
+'
+	os.write_file(mock_srv, srv_script) or { assert false }
+	os.chmod(mock_srv, 0o755) or { assert false }
+
+	caps := probe_witty_server_capabilities(mock_srv)
+	assert (caps['supports_server'] or { json2.Any(false) }).bool()
+	assert (caps['supports_socket'] or { json2.Any(false) }).bool()
+
+	mock_wc := os.join_path(tmp, 'wittyclient')
+	wc_script := r'#!/bin/sh
+while [ $# -gt 0 ] && [ "$1" != "-e" ]; do shift; done
+if [ "$1" = "-e" ]; then shift; fi
+"$@" &
+exit 0
+'
+	os.write_file(mock_wc, wc_script) or { assert false }
+	os.chmod(mock_wc, 0o755) or { assert false }
+
+	env_info := {
+		'cgroup': json2.Any({
+			'pids_max':         json2.Any('512')
+			'memory_max_bytes': json2.Any(i64(6) * 1024 * 1024 * 1024)
+		})
+		'ram_available_bytes': json2.Any(i64(8) * 1024 * 1024 * 1024)
+	}
+	res := measure_witty_server_client_with_client(mock_srv, mock_wc, cfg, tmp, env_info, [1], 2,
+		10.0)
+	assert (res['classification'] or { json2.Any('') }).str() == 'PASS'
+	assert (res['client_mode'] or { json2.Any('') }).str() == 'wittyclient'
+	assert (res['client_binary'] or { json2.Any('') }).str() == mock_wc
 }
