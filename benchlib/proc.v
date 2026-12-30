@@ -41,6 +41,7 @@ $if windows {
 	#include <windows.h>
 	#include <tlhelp32.h>
 	#include <psapi.h>
+	@[typedef]
 	struct C.PROCESSENTRY32W {
 	mut:
 		dwSize              u32
@@ -54,6 +55,7 @@ $if windows {
 		dwFlags             u32
 		szExeFile           [260]u16
 	}
+	@[typedef]
 	struct C.PROCESS_MEMORY_COUNTERS_EX {
 	mut:
 		cb                         u32
@@ -68,6 +70,7 @@ $if windows {
 		PeakPagefileUsage          uint
 		PrivateUsage               uint
 	}
+	@[typedef]
 	struct C.FILETIME {
 	mut:
 		dwLowDateTime  u32
@@ -78,7 +81,7 @@ $if windows {
 	fn C.Process32NextW(hSnapshot voidptr, lppe &C.PROCESSENTRY32W) bool
 	fn C.OpenProcess(dwDesiredAccess u32, bInheritHandle bool, dwProcessId u32) voidptr
 	fn C.CloseHandle(hObject voidptr) bool
-	fn C.GetProcessMemoryInfo(Process voidptr, ppsmemCounters &C.PROCESS_MEMORY_COUNTERS_EX, cb u32) bool
+	fn C.GetProcessMemoryInfo(Process voidptr, ppsmemCounters voidptr, cb u32) bool
 	fn C.GetProcessTimes(hProcess voidptr, lpCreationTime &C.FILETIME, lpExitTime &C.FILETIME, lpKernelTime &C.FILETIME, lpUserTime &C.FILETIME) bool
 }
 
@@ -501,7 +504,7 @@ fn win32_snapshot_rows() []WinProcRow {
 			if handle != unsafe { nil } {
 				mut pmc := C.PROCESS_MEMORY_COUNTERS_EX{}
 				pmc.cb = u32(sizeof(C.PROCESS_MEMORY_COUNTERS_EX))
-				if C.GetProcessMemoryInfo(handle, &pmc, pmc.cb) {
+				if C.GetProcessMemoryInfo(handle, voidptr(&pmc), pmc.cb) {
 					rss_kb = int(pmc.WorkingSetSize / 1024)
 					priv_kb = int(pmc.PrivateUsage / 1024)
 				}

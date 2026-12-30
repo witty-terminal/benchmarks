@@ -25,6 +25,7 @@ $if macos {
 $if windows {
 	#flag windows -luser32
 	#include <windows.h>
+	@[typedef]
 	struct C.MEMORYSTATUSEX {
 	mut:
 		dwLength                u32
