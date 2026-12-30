@@ -323,7 +323,7 @@ jobs:
         run: |
           brew install freetype harfbuzz fontconfig oniguruma pkg-config gettext
           for cask in ghostty kitty alacritty; do
-            brew install --cask --no-quarantine "$cask" || echo "warning: $cask cask install failed; will record skipped"
+            brew install --cask "$cask" || echo "warning: $cask cask install failed; will record skipped"
           done
           for app in /Applications/Ghostty.app /Applications/kitty.app /Applications/Alacritty.app; do
             if [[ -d "$app" ]]; then
