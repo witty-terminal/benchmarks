@@ -18,4 +18,7 @@ results/*.md
 results/*.csv
 !results/latest.json
 !results/latest.csv
+!results/agent-workloads.json
+!results/linux-wayland.json
+!results/linux-wayland.csv
 !results/.gitkeep
