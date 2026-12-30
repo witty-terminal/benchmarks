@@ -2236,7 +2236,9 @@ fn measure_witty_client_once(witty_bin string, wittyclient_bin string, sock_path
 	p.use_pgroup = true
 	p.set_args(args)
 	mut env := os.environ()
-	env['XDG_RUNTIME_DIR'] = xdg_runtime
+	if !use_socket_flag {
+		env['XDG_RUNTIME_DIR'] = xdg_runtime
+	}
 	env['XDG_CONFIG_HOME'] = xdg_config
 	p.set_environment(env)
 	p.set_redirect_stdio()
@@ -2400,7 +2402,9 @@ pub fn measure_witty_server_client_with_client(witty_bin string, wittyclient_bin
 	}
 	srv.set_args(srv_args)
 	mut srv_env := os.environ()
-	srv_env['XDG_RUNTIME_DIR'] = short_xr
+	if !supports_socket {
+		srv_env['XDG_RUNTIME_DIR'] = short_xr
+	}
 	srv_env['XDG_CONFIG_HOME'] = xcfg
 	srv.set_environment(srv_env)
 	srv.set_redirect_stdio()

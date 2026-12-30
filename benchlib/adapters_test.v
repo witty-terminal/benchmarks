@@ -609,7 +609,49 @@ exit 0
 		})
 		'ram_available_bytes': json2.Any(i64(8) * 1024 * 1024 * 1024)
 	}
-	res := measure_witty_server_client_with_client(mock_srv, mock_wc, cfg, tmp, env_info, [1], 2,
+	// Verify XDG_RUNTIME_DIR is preserved when --socket= is supported so Wayland wl_display_connect still succeeds.
+	orig_xdg := os.getenv('XDG_RUNTIME_DIR')
+	sentinel_xdg := os.join_path(tmp, 'xdg_orig')
+	os.mkdir_all(sentinel_xdg) or { assert false }
+	wl_sock := os.join_path(sentinel_xdg, 'wayland-test-0')
+	os.write_file(wl_sock, 'ok\n') or { assert false }
+	os.setenv('XDG_RUNTIME_DIR', sentinel_xdg, true)
+	defer {
+		if orig_xdg == '' {
+			os.unsetenv('XDG_RUNTIME_DIR')
+		} else {
+			os.setenv('XDG_RUNTIME_DIR', orig_xdg, true)
+		}
+	}
+	wl_check_srv := os.join_path(tmp, 'witty_wl_check')
+	wl_srv_script := r'#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "witty +new-window --headless --agent session --screenshot"
+  exit 0
+fi
+if [ "$1" = "--socket=" ]; then
+  echo "Witty: --socket requires a non-empty path" >&2
+  exit 1
+fi
+if [ "$1" = "--server" ]; then
+  if [ ! -e "$XDG_RUNTIME_DIR/wayland-test-0" ]; then
+    echo "Witty: wl_display_connect failed (XDG_RUNTIME_DIR clobbered)" >&2
+    exit 1
+  fi
+  sock=""
+  for a in "$@"; do case "$a" in --socket=*) sock="${a#--socket=}";; esac; done
+  mkdir -p "$(dirname "$sock")"
+  : > "$sock"
+  trap "rm -f $sock; exit 0" TERM INT
+  while [ -e "$sock" ]; do sleep 0.05; done
+  exit 0
+fi
+exit 1
+'
+	os.write_file(wl_check_srv, wl_srv_script) or { assert false }
+	os.chmod(wl_check_srv, 0o755) or { assert false }
+
+	res := measure_witty_server_client_with_client(wl_check_srv, mock_wc, cfg, tmp, env_info, [1], 2,
 		10.0)
 	assert (res['classification'] or { json2.Any('') }).str() == 'PASS'
 	assert (res['client_mode'] or { json2.Any('') }).str() == 'wittyclient'
