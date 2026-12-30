@@ -1,8 +1,8 @@
 platform,terminal,status,classification,cgroup_throttled,version,binary_bytes,bundle_or_prefix_bytes,startup_cold_p50_ms,startup_warm_p50_ms,startup_warm_p95_ms,startup_warm_p99_ms,startup_warm_ci95_low_ms,startup_warm_ci95_high_ms,first_frame_p50_ms,vt_dense_ascii_mib_s,vt_sgr_color_flood_mib_s,vt_unicode_grapheme_mib_s,vt_alt_screen_tui_mib_s,idle_cpu_pct,idle_wakeups_per_sec,mem_idle_rss_mib,mem_idle_pss_mib,mem_100k_rss_mib,mem_100k_pss_mib,scrollback_1m_rss_mib,scrollback_10m_rss_mib
 linux,footclient,ok,PASS,false,footclient version: 1.25.0 +pgo +ime +graphemes -assertions,31176,622953,,,,,,,,,,,,,,,,,,,
 linux,tmux,ok,PASS,false,tmux 3.6,1209016,1276491,,,,,,,,,,,,,,,,,,,
-linux,witty,failed,FAIL,false,Witty 0.0.13,27444176,0,,,,,,,51.097,,,,,,,,,,,,
-linux,ghostty,ok,PASS,false,Ghostty 1.4.0,29374944,35415090,656.727,361.437,374.619,374.619,358.381,365.651,,58.41,30.439,19.305,24.438,10,86.331,255.809,238.92,264.559,247.67,270.84,
-linux,kitty,ok,PASS,false,kitty 0.45.0 created by Kovid Goyal,84432,31224388,874.019,827.846,843.895,843.895,822.512,837.418,,21.376,18.538,16.749,19.519,0,10.333,190.316,171.525,624.672,605.881,4526.168,
-linux,alacritty,ok,PASS,false,alacritty 0.16.1,8734232,8807459,101.444,65.918,69.323,69.323,64.86,67.368,,30.139,44.589,37.32,43.939,0,10,131.133,122.285,464.23,455.383,,
-linux,foot,ok,PASS,false,foot version: 1.25.0 +pgo +ime +graphemes -assertions,491208,622953,29.296,11.803,12.255,12.255,11.684,12.052,,66.733,71.781,39.918,78.858,0,10,21.813,14.985,273.809,266.981,2533.262,
+linux,witty,ok,PASS,false,Witty 0.0.14,20413272,0,43.865,12.137,13.528,13.528,11.94,12.74,60.995,267.283,149.229,37.879,237.857,0,12.333,36.457,27.286,40.211,31.04,44.105,
+linux,ghostty,ok,PASS,false,Ghostty 1.4.0,29374944,35415090,439.681,244.201,253.656,253.656,242.578,247.379,,63.44,32.699,31.676,70.832,5.333,85.998,255.777,239.03,264.539,247.792,267.621,
+linux,kitty,ok,PASS,false,kitty 0.45.0 created by Kovid Goyal,84432,31224388,557.6,517.504,531.072,531.072,513.382,523.761,,50.437,46.931,36.636,36.203,0,10.333,189.758,171.02,624.164,605.426,4529.371,
+linux,alacritty,ok,PASS,false,alacritty 0.16.1,8734232,8807459,81.362,48.042,49.768,49.768,47.093,48.964,,56.411,91.384,67.074,84.384,0,10,130.902,122.165,464.035,455.298,,
+linux,foot,ok,PASS,false,foot version: 1.25.0 +pgo +ime +graphemes -assertions,491208,622953,24.49,8.509,8.749,8.749,8.381,8.659,,115.76,134.745,70.033,170.149,0,10,21.914,15.085,273.898,267.069,2533.297,
