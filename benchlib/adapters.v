@@ -3624,19 +3624,28 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 				entry['warm_standalone'] = swarm
 				if tid == 'witty' {
 					wbin := ad.binary_path or { '' }
-					wcaps := probe_witty_server_capabilities(wbin)
-					if (wcaps['supports_server'] or { json2.Any(false) }).bool() {
-						client_desc := if cfg.wittyclient_bin != '' && os.is_file(cfg.wittyclient_bin) {
-							'wittyclient'
-						} else {
-							'+new-window'
-						}
-						eprintln('[bench] witty: measuring witty --server/${client_desc} (sweeps=${cfg.window_sweep_counts})')
-						entry['server_client'] = json2.Any(measure_witty_server_client_with_client(wbin,
-							cfg.wittyclient_bin, configs[tid], work_dir, env_info,
-							cfg.window_sweep_counts, math.max(1, cfg.runs), 30.0))
+					if plat_key != 'linux' {
+						mut wsc := map[string]json2.Any{}
+						wsc['status'] = json2.Any('unsupported')
+						wsc['classification'] = json2.Any(Classification.unsupported.code())
+						wsc['supports_server'] = json2.Any(false)
+						wsc['skip_reason'] = json2.Any('witty --server Unix socket daemon mode is currently Linux-only (host=${plat_key})')
+						entry['server_client'] = json2.Any(wsc)
 					} else {
-						entry['server_client'] = json2.Any(wcaps)
+						wcaps := probe_witty_server_capabilities(wbin)
+						if (wcaps['supports_server'] or { json2.Any(false) }).bool() {
+							client_desc := if cfg.wittyclient_bin != '' && os.is_file(cfg.wittyclient_bin) {
+								'wittyclient'
+							} else {
+								'+new-window'
+							}
+							eprintln('[bench] witty: measuring witty --server/${client_desc} (sweeps=${cfg.window_sweep_counts})')
+							entry['server_client'] = json2.Any(measure_witty_server_client_with_client(wbin,
+								cfg.wittyclient_bin, configs[tid], work_dir, env_info,
+								cfg.window_sweep_counts, math.max(1, cfg.runs), 30.0))
+						} else {
+							entry['server_client'] = json2.Any(wcaps)
+						}
 					}
 				} else {
 					entry['server_client'] = json2.Any(json2.Null{})
