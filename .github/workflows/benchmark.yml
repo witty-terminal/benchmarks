@@ -97,7 +97,7 @@ jobs:
           sha=$(git -C witty rev-parse --short HEAD)
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
 
-      - name: Install build deps, Xvfb, Cage, tmux, Kitty, Alacritty, Foot, and XTerm
+      - name: Install build deps, Xvfb, Cage, tmux, Kitty, Alacritty, Foot, XTerm, and st
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
@@ -106,7 +106,9 @@ jobs:
             libxml2-dev libpng-dev zlib1g-dev libbz2-dev \
             libx11-dev libxi-dev libxcursor-dev libxrandr-dev libwayland-dev wayland-protocols \
             libegl-dev libgl-dev libgl1-mesa-dri mesa-utils fonts-dejavu-core \
-            dbus-daemon xvfb cage tmux kitty alacritty foot xterm
+            dbus-daemon xvfb cage tmux kitty alacritty foot xterm stterm
+          which st stterm || true
+          st -v 2>&1 || stterm -v 2>&1 || true
 
       - name: Install Ghostty 1.4.0 (ubuntu-26.04)
         run: |
@@ -147,7 +149,7 @@ jobs:
             bash .github/scripts/install-ui.sh
           fi
 
-      - name: Build Witty and witty-bench (ReleaseFast)
+      - name: Build Witty, witty-bench, wittyclient, and sw_wayland (ReleaseFast)
         working-directory: witty
         run: |
           if [[ -f .github/scripts/ci_build.vsh ]]; then
@@ -156,6 +158,26 @@ jobs:
           else
             bash .github/scripts/ci-build.sh install --system \
               -Doptimize=ReleaseFast -Dstrip=true -Demit-bench=true -Demit-docs=false
+          fi
+          if [[ -f cmd/wittyclient/Makefile ]]; then
+            make -C cmd/wittyclient CC=clang
+            cp cmd/wittyclient/wittyclient "$RUNNER_TEMP/witty/bin/wittyclient"
+            ldd "$RUNNER_TEMP/witty/bin/wittyclient" || true
+          fi
+          if grep -q "sw_wayland" build_support/config.v 2>/dev/null; then
+            mkdir -p "$RUNNER_TEMP/sw-stage"
+            if [[ -f .github/scripts/ci_build.vsh ]]; then
+              RUNNER_TEMP="$RUNNER_TEMP/sw-stage" v run .github/scripts/ci_build.vsh install --system \
+                -Drenderer=software -Dwayland=true -Doptimize=ReleaseFast -Dstrip=true -Demit-docs=false
+            else
+              RUNNER_TEMP="$RUNNER_TEMP/sw-stage" bash .github/scripts/ci-build.sh install --system \
+                -Drenderer=software -Dwayland=true -Doptimize=ReleaseFast -Dstrip=true -Demit-docs=false
+            fi
+            echo "=== ldd sw_wayland witty ==="
+            ldd "$RUNNER_TEMP/sw-stage/witty/bin/witty" || true
+            if ldd "$RUNNER_TEMP/sw-stage/witty/bin/witty" | grep -qE 'libGL\.so|libEGL\.so|libLLVM'; then
+              echo "::warning::sw_wayland binary unexpectedly linked GPU/GL libraries"
+            fi
           fi
           tar -czf "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" -C "$RUNNER_TEMP" witty
           "$RUNNER_TEMP/witty/bin/witty" --version
@@ -176,6 +198,10 @@ jobs:
           WINDOW_SWEEP_COUNTS: ${{ github.event.inputs.window_sweep_counts || '1,5,10,25' }}
         run: |
           mkdir -p results
+          WC_FLAG=()
+          if [[ -x "$RUNNER_TEMP/witty/bin/wittyclient" ]]; then
+            WC_FLAG=(--wittyclient-bin "$RUNNER_TEMP/witty/bin/wittyclient")
+          fi
           xvfb-run -a -s "-screen 0 1920x1080x24 -noreset" dbus-run-session -- \
             v run benchmarks/terminal_bench.vsh \
               --runs "$RUNS" \
@@ -188,6 +214,7 @@ jobs:
               --scrollback-tiers "$SCROLLBACK_TIERS" \
               --window-sweep-counts "$WINDOW_SWEEP_COUNTS" \
               --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
+              "${WC_FLAG[@]}" \
               --witty-prefix "$RUNNER_TEMP/witty" \
               --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
               --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
@@ -202,7 +229,7 @@ jobs:
               --csv-out results/linux.csv
           cat results/linux.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run headless Wayland (cage) benchmarks (incl. foot & footclient)
+      - name: Run headless Wayland (cage) benchmarks (incl. sw_wayland, wittyclient, foot & footclient)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           WLR_RENDERER: pixman
@@ -218,6 +245,17 @@ jobs:
           WINDOW_SWEEP_COUNTS: ${{ github.event.inputs.window_sweep_counts || '1,5,10,25' }}
         run: |
           mkdir -p results
+          WL_WITTY_BIN="$RUNNER_TEMP/witty/bin/witty"
+          WL_WITTY_PREFIX="$RUNNER_TEMP/witty"
+          if [[ -x "$RUNNER_TEMP/sw-stage/witty/bin/witty" ]]; then
+            WL_WITTY_BIN="$RUNNER_TEMP/sw-stage/witty/bin/witty"
+            WL_WITTY_PREFIX="$RUNNER_TEMP/sw-stage/witty"
+            echo "Using pure Wayland wl_shm software backend: $WL_WITTY_BIN"
+          fi
+          WC_FLAG=()
+          if [[ -x "$RUNNER_TEMP/witty/bin/wittyclient" ]]; then
+            WC_FLAG=(--wittyclient-bin "$RUNNER_TEMP/witty/bin/wittyclient")
+          fi
           dbus-run-session -- \
             v run benchmarks/terminal_bench.vsh \
               --wayland-backend cage-headless \
@@ -232,8 +270,9 @@ jobs:
               --order-seed "$ORDER_SEED" \
               --scrollback-tiers "$SCROLLBACK_TIERS" \
               --window-sweep-counts "$WINDOW_SWEEP_COUNTS" \
-              --witty-bin "$RUNNER_TEMP/witty/bin/witty" \
-              --witty-prefix "$RUNNER_TEMP/witty" \
+              --witty-bin "$WL_WITTY_BIN" \
+              "${WC_FLAG[@]}" \
+              --witty-prefix "$WL_WITTY_PREFIX" \
               --witty-tarball "$RUNNER_TEMP/witty-linux-x86_64.tar.gz" \
               --witty-bench-bin "$RUNNER_TEMP/witty/bin/witty-bench" \
               --witty-repo-dir witty \
@@ -276,8 +315,8 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS Benchmarks (macos-15 Apple Silicon)
-    runs-on: macos-15
+    name: macOS Benchmarks (macos-26 Apple Silicon)
+    runs-on: macos-26
     timeout-minutes: 120
     env:
       VFLAGS: -cc clang -nocache

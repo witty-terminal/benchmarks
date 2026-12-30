@@ -68,7 +68,7 @@ fn main() {
 	mut fp := flag.new_flag_parser(os.args)
 	fp.application('terminal_bench.vsh')
 	fp.version(benchlib.schema_version)
-	fp.description('Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty, wezterm, foot, xterm, rio, tmux)')
+	fp.description('Head-to-head terminal benchmark suite (Schema 4.0.0: witty, ghostty, kitty, alacritty, wezterm, foot, footclient, xterm, st, rio, tmux)')
 	fp.skip_executable()
 
 	terminals := fp.string_multi('terminal', 0, 'Restrict to specific terminal(s); defaults to all configured terminals')
@@ -93,6 +93,7 @@ fn main() {
 	skip_scrollback_scaling := fp.bool('skip-scrollback-scaling', 0, false, 'Skip scrollback_scaling measurement')
 	skip_frame_pacing := fp.bool('skip-frame-pacing', 0, false, 'Skip first_frame and frame_pacing measurement')
 	witty_bin := fp.string('witty-bin', 0, '', 'Path to witty binary')
+	wittyclient_bin := fp.string('wittyclient-bin', 0, '', 'Path to wittyclient binary')
 	witty_prefix := fp.string('witty-prefix', 0, '', 'Path to witty install prefix or .app')
 	witty_tarball := fp.string('witty-tarball', 0, '', 'Path to witty release archive')
 	witty_bench_bin := fp.string('witty-bench-bin', 0, '', 'Path to witty-bench binary')
@@ -107,6 +108,7 @@ fn main() {
 	foot_bin := fp.string('foot-bin', 0, '', 'Path to foot binary')
 	footclient_bin := fp.string('footclient-bin', 0, '', 'Path to footclient binary')
 	xterm_bin := fp.string('xterm-bin', 0, '', 'Path to xterm binary')
+	st_bin := fp.string('st-bin', 0, '', 'Path to suckless st / stterm binary')
 	rio_bin := fp.string('rio-bin', 0, '', 'Path to rio binary')
 	tmux_bin := fp.string('tmux-bin', 0, '', 'Path to tmux binary')
 	witty_repo := fp.string('witty-repo', 0, 'witty-terminal/witty', 'Witty repository slug')
@@ -176,6 +178,7 @@ fn main() {
 		skip_scrollback_scaling: skip_scrollback_scaling
 		skip_frame_pacing:       skip_frame_pacing
 		witty_bin:               witty_bin
+		wittyclient_bin:         wittyclient_bin
 		witty_prefix:            witty_prefix
 		witty_tarball:           witty_tarball
 		witty_bench_bin:         witty_bench_bin
@@ -190,6 +193,7 @@ fn main() {
 		foot_bin:                foot_bin
 		footclient_bin:          footclient_bin
 		xterm_bin:               xterm_bin
+		st_bin:                  st_bin
 		rio_bin:                 rio_bin
 		tmux_bin:                tmux_bin
 		witty_repo:              witty_repo
