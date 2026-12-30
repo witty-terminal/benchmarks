@@ -2308,7 +2308,7 @@ pub fn measure_witty_server_client(witty_bin string, config_path string, work_di
 	mut srv := os.new_process(witty_bin)
 	srv.use_pgroup = true
 	srv.set_args(['--server', '--config-default-files=false', '--config-file=${config_path}',
-		'--class=${ipc_class}', '-e', '${shell_quote_arg(sleep_bin)} 600'])
+		'--class=${ipc_class}', '-e', '${shell_quote_arg(sleep_bin)} 3600'])
 	mut srv_env := os.environ()
 	srv_env['XDG_RUNTIME_DIR'] = short_xr
 	srv_env['XDG_CONFIG_HOME'] = xcfg
@@ -3202,6 +3202,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			entry['memory'] = json2.Any(json2.Null{})
 			terminal_results['footclient'] = json2.Any(entry)
 		} else {
+			eprintln('[bench] footclient: measuring foot --server/footclient (sweeps=${cfg.window_sweep_counts})')
 			sc := measure_foot_server_client(ft_bin, fc_bin, configs['footclient'], work_dir,
 				env_info, cfg.window_sweep_counts, math.max(1, cfg.runs), 30.0)
 			sc_st := (sc['status'] or { json2.Any('failed') }).str()
@@ -3256,6 +3257,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			entry['memory'] = json2.Any(json2.Null{})
 			terminal_results['tmux'] = json2.Any(entry)
 		} else {
+			eprintln('[bench] tmux: measuring tmux server/client (sweeps=${cfg.window_sweep_counts})')
 			sc := measure_tmux_server_client(tx_bin, configs['tmux'], work_dir, env_info,
 				cfg.window_sweep_counts, math.max(1, cfg.runs), 30.0)
 			sc_st := (sc['status'] or { json2.Any('failed') }).str()
@@ -3394,6 +3396,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 			for tid in ready_tids {
 				ready_adapters[tid] = adapters[tid]
 			}
+			eprintln('[bench] startup: interleaved cold/warm for ${ready_tids}')
 			startup_map, startup_sched := measure_interleaved_startup(ready_adapters, configs,
 				work_dir, plat_key, cfg.cold_runs, cfg.warmup_runs, cfg.runs, cfg.order_seed, 30.0)
 			trial_schedule << startup_sched
@@ -3421,6 +3424,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 						vt_results[tid] = r
 					} else {
 						ad := adapters[tid]
+						eprintln('[bench] vt_throughput: ${tid}')
 						vt_results[tid] = measure_terminal_vt_throughput(&ad, configs[tid], payloads,
 							work_dir, cfg.vt_runs, cfg.vt_warmup, 300.0)
 					}
@@ -3444,6 +3448,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 						idle_results[tid] = r
 					} else {
 						ad := adapters[tid]
+						eprintln('[bench] idle_power: ${tid}')
 						idle_results[tid] = measure_terminal_idle_power(&ad, configs[tid], work_dir,
 							800, cfg.idle_window_sec, 60.0)
 					}
@@ -3465,11 +3470,13 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 						continue
 					}
 					ad := adapters[tid]
+					eprintln('[bench] memory: ${tid}')
 					mem_results[tid] = measure_terminal_memory(&ad, configs[tid], scrollback_100k_path,
 						work_dir, 1200, 120.0)
 					if cfg.skip_scrollback_scaling {
 						scaling_results[tid] = map[string]json2.Any{}
 					} else {
+						eprintln('[bench] scrollback_scaling: ${tid} tiers=${cfg.scrollback_tiers}')
 						scaling_results[tid] = measure_terminal_scrollback_scaling(&ad, work_dir,
 							env_info, cfg.scrollback_tiers, cfg.cols, cfg.rows, cfg.payload_seed, 800)
 					}
@@ -3497,6 +3504,7 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 					wbin := ad.binary_path or { '' }
 					wcaps := probe_witty_server_capabilities(wbin)
 					if (wcaps['supports_server'] or { json2.Any(false) }).bool() {
+						eprintln('[bench] witty: measuring witty --server/+new-window (sweeps=${cfg.window_sweep_counts})')
 						entry['server_client'] = json2.Any(measure_witty_server_client(wbin,
 							configs[tid], work_dir, env_info, cfg.window_sweep_counts,
 							math.max(1, cfg.runs), 30.0))

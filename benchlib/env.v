@@ -960,7 +960,7 @@ pub fn start_headless_wayland_session_with_dirs(work_dir string, requested strin
 		env_overrides['WESTON_BACKEND'] = 'headless'
 	} else {
 		sleep_bin := os.find_abs_path_of_executable('sleep') or { 'sleep' }
-		p.set_args(['--', sleep_bin, '600'])
+		p.set_args(['--', sleep_bin, '7200'])
 		env['WLR_BACKENDS'] = 'headless'
 		env['WLR_LIBINPUT_NO_DEVICES'] = '1'
 		env['LIBSEAT_BACKEND'] = 'noop'
