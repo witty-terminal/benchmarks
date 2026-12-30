@@ -11,8 +11,8 @@ $if !windows {
 
 $if windows {
 	#include <windows.h>
-	fn C.QueryPerformanceCounter(lpPerformanceCount voidptr) bool
-	fn C.QueryPerformanceFrequency(lpFrequency voidptr) bool
+	fn C.QueryPerformanceCounter(&u64) C.BOOL
+	fn C.QueryPerformanceFrequency(&u64) C.BOOL
 }
 
 const clock_helper_win_c = '#include <stdio.h>
@@ -61,12 +61,12 @@ int main(int argc, char **argv) {
 
 pub fn monotonic_now_ns() i64 {
 	$if windows {
-		mut c := i64(0)
-		mut f := i64(0)
-		if C.QueryPerformanceFrequency(voidptr(&f)) && C.QueryPerformanceCounter(voidptr(&c)) && f > 0 {
+		mut c := u64(0)
+		mut f := u64(0)
+		if C.QueryPerformanceFrequency(&f) != 0 && C.QueryPerformanceCounter(&c) != 0 && f > 0 {
 			q := c / f
 			r := c % f
-			return q * 1_000_000_000 + (r * 1_000_000_000) / f
+			return i64(q * 1_000_000_000 + (r * 1_000_000_000) / f)
 		}
 		return time.now().unix_nano()
 	} $else {
