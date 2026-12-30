@@ -19,6 +19,7 @@ $if linux {
 
 $if macos {
 	#flag darwin -framework CoreGraphics
+	#include <CoreGraphics/CoreGraphics.h>
 	fn C.CGGetActiveDisplayList(max_displays u32, active_displays voidptr, display_count &u32) int
 }
 
