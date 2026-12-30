@@ -9,15 +9,23 @@ $if !windows {
 	#include <time.h>
 }
 
+$if windows {
+	#include <windows.h>
+	fn C.QueryPerformanceCounter(lpPerformanceCount voidptr) bool
+	fn C.QueryPerformanceFrequency(lpFrequency voidptr) bool
+}
+
 const clock_helper_win_c = '#include <stdio.h>
-#include <time.h>
+#include <windows.h>
 
 int main(int argc, char **argv) {
-    struct timespec ts;
-    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) {
+    LARGE_INTEGER c, f;
+    if (!QueryPerformanceFrequency(&f) || !QueryPerformanceCounter(&c) || f.QuadPart <= 0) {
         return 1;
     }
-    long long ns = (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+    long long q = c.QuadPart / f.QuadPart;
+    long long r = c.QuadPart % f.QuadPart;
+    long long ns = q * 1000000000LL + (r * 1000000000LL) / f.QuadPart;
     FILE *out = argc > 1 ? fopen(argv[1], "w") : stdout;
     if (!out) {
         return 2;
@@ -52,7 +60,18 @@ int main(int argc, char **argv) {
 '
 
 pub fn monotonic_now_ns() i64 {
-	return time.sys_mono_now()
+	$if windows {
+		mut c := i64(0)
+		mut f := i64(0)
+		if C.QueryPerformanceFrequency(voidptr(&f)) && C.QueryPerformanceCounter(voidptr(&c)) && f > 0 {
+			q := c / f
+			r := c % f
+			return q * 1_000_000_000 + (r * 1_000_000_000) / f
+		}
+		return time.now().unix_nano()
+	} $else {
+		return time.sys_mono_now()
+	}
 }
 
 pub struct ScheduleBlock {
@@ -1020,7 +1039,7 @@ fn run_startup_once(adapter &TerminalAdapter, config_path string, clock_cmd []st
 		txt := (os.read_file(sentinel) or { '' }).trim_space()
 		if is_all_digits(txt) {
 			t_ready_ns := txt.i64()
-			if t_ready_ns >= t0_ns {
+			if t_ready_ns >= t0_ns && t_ready_ns <= t_exit_ns {
 				ready_ms = f64(t_ready_ns - t0_ns) / 1e6
 			}
 		}
@@ -1913,7 +1932,7 @@ fn measure_footclient_once(footclient_bin string, sock_path string, clock_cmd []
 		txt := (os.read_file(sentinel) or { '' }).trim_space()
 		if is_all_digits(txt) {
 			t_ready := txt.i64()
-			if t_ready >= t0_ns {
+			if t_ready >= t0_ns && t_ready <= t_exit_ns {
 				ready_ms = f64(t_ready - t0_ns) / 1e6
 			}
 		}
@@ -2200,7 +2219,7 @@ fn measure_witty_client_once(witty_bin string, ipc_class string, xdg_runtime str
 	txt := (os.read_file(sentinel) or { '' }).trim_space()
 	if is_all_digits(txt) {
 		t_ready := txt.i64()
-		if t_ready >= t0_ns {
+		if t_ready >= t0_ns && t_ready <= t_exit_ns {
 			ready_ms = f64(t_ready - t0_ns) / 1e6
 		}
 	}
