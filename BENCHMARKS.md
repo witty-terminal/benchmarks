@@ -140,7 +140,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 | `terminal-stream:unicode_grapheme:max_scrollback=100000` | `PASS` | 5 | 75.453 | 75.834 | 75.834 | 66.266 |
 | `terminal-stream:unicode_grapheme:max_scrollback=1000000` | `PASS` | 5 | 75.503 | 77.514 | 77.514 | 66.223 |
 
-## Platform: macOS (`macos-15`)
+## Platform: macOS (`macos-26`)
 
 - **Status:** `skipped` / `SKIPPED` (macOS benchmark artifact not provided)
 

@@ -3,7 +3,7 @@
 Reproducible, cross-platform pure-V (`.vsh` + `benchlib/`) benchmark suite comparing **Witty**
 (`witty-terminal/witty`) against **Ghostty**, **Kitty**, **Alacritty**, **WezTerm**, **Foot**
 (standalone `foot` AND daemonized `foot --server` / `footclient`), **XTerm**, **Rio**, and
-**tmux** on Linux (`ubuntu-26.04`), macOS (`macos-15`), and Windows (`windows-2022`).
+**tmux** on Linux (`ubuntu-26.04`), macOS (`macos-26`), and Windows (`windows-2022`).
 
 Track upcoming benchmark gates and Witty milestones on the
 [Witty Roadmap](https://github.com/orgs/witty-terminal/projects/1).
@@ -80,7 +80,7 @@ Every published result in this repository adheres to strict reproducibility and 
 - `benchlib/`: Reusable pure-V library modules and `*_test.v` unit tests.
 - `agent-workloads/`: 8 deterministic fixture workloads and observation mode documentation.
 - `.github/workflows/ci.yml`: V typecheck, `v test benchlib`, report check, SHA/dash verification.
-- `.github/workflows/benchmark.yml`: Multi-OS CI workflow (`ubuntu-26.04`, `macos-15`, `windows-2022`).
+- `.github/workflows/benchmark.yml`: Multi-OS CI workflow (`ubuntu-26.04`, `macos-26`, `windows-2022`).
 
 ## Usage
 
