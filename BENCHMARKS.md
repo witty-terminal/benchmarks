@@ -289,7 +289,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | `dense_ascii` | `sgr_color_flood` | `unicode_grapheme` | `alt_screen_tui` |
 |---|---:|---:|---:|---:|
-| `witty` | n/a | n/a | n/a | n/a |
+| `witty` | FAIL | FAIL | FAIL | FAIL |
 | `ghostty` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
 | `kitty` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
 | `alacritty` | FAIL | FAIL | FAIL | FAIL |

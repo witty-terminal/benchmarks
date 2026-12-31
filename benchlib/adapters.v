@@ -3680,6 +3680,12 @@ pub fn run_suite(cfg SuiteConfig) !map[string]json2.Any {
 					entry['frame_pacing'] = json2.Any(fp_entry)
 					entry['vt_throughput'] = vt_entry['workloads'] or { json2.Any(map[string]json2.Any{}) }
 					entry['vt_throughput_status'] = vt_entry['status'] or { json2.Any('ok') }
+					if vt_cls := vt_entry['classification'] {
+						entry['vt_throughput_classification'] = vt_cls
+					}
+					if vt_reason := vt_entry['skip_reason'] {
+						entry['vt_throughput_skip_reason'] = vt_reason
+					}
 					entry['idle_power'] = json2.Any(idle_results[tid] or { map[string]json2.Any{} })
 					entry['scrollback_scaling'] = json2.Any(scaling_results[tid] or { map[string]json2.Any{} })
 					entry['memory'] = json2.Any(mem_results[tid] or { map[string]json2.Any{} })
