@@ -524,7 +524,7 @@ fn fmt_py_float(m map[string]json2.Any, key string, fallback string) string {
 }
 
 fn render_platform_section_v3(plat_name string, plat map[string]json2.Any) []string {
-	title := if plat_name == 'linux' { 'Linux (`ubuntu-26.04`)' } else { 'macOS (`macos-15`)' }
+	title := if plat_name == 'linux' { 'Linux (`ubuntu-26.04`)' } else { 'macOS (`macos-26`)' }
 	mut lines := ['## Platform: ${title}', '']
 	if (plat['status'] or { json2.Any('') }).str() != 'ok' {
 		lines << '- **Status:** `${get_str(plat, "status", "skipped")}` (${get_str(plat, "skip_reason", "no reason")})'
@@ -682,7 +682,7 @@ fn render_platform_section_v3(plat_name string, plat map[string]json2.Any) []str
 fn render_platform_section_v4(plat_name string, plat map[string]json2.Any) []string {
 	title := match plat_name {
 		'linux' { 'Linux (`ubuntu-26.04`)' }
-		'macos' { 'macOS (`macos-15`)' }
+		'macos' { 'macOS (`macos-26`)' }
 		'windows' { 'Windows (`windows-2022`)' }
 		else { plat_name }
 	}
@@ -968,7 +968,7 @@ pub fn render_empty_benchmarks_markdown() string {
 		'',
 		'No CI benchmark run has been committed to `results/latest.json` yet.',
 		'',
-		'All published metrics in this repository come strictly from real executions on GitHub Actions CI (`ubuntu-26.04`, `macos-15`, and `windows-2022`) via `.github/workflows/benchmark.yml`. Run the Benchmark workflow or invoke `terminal_bench.vsh` and `generate_report.vsh` to populate `results/latest.json` and regenerate this report.',
+		'All published metrics in this repository come strictly from real executions on GitHub Actions CI (`ubuntu-26.04`, `macos-26`, and `windows-2022`) via `.github/workflows/benchmark.yml`. Run the Benchmark workflow or invoke `terminal_bench.vsh` and `generate_report.vsh` to populate `results/latest.json` and regenerate this report.',
 		'',
 	].join('\n')
 }
