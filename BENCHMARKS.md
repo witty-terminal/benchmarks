@@ -4,10 +4,10 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 ## Run Metadata
 
-- **Generated (UTC):** `2026-12-30T16:28:55+00:00`
-- **Witty Source:** `witty-terminal/witty@0.0.14` (commit `5b48ae8`)
+- **Generated (UTC):** `2026-12-31T00:17:39+00:00`
+- **Witty Source:** `witty-terminal/witty@0.0.15` (commit `74b1512`)
 - **Payload Seed / Scale:** `20260401` (scale `1.0`)
-- **Witty Dirty State:** `true` | **Compiler:** `Ubuntu clang version 21.1.8 (6ubuntu1)` | **V:** `V 0.5.3 74023a6`
+- **Witty Dirty State:** `true` | **Compiler:** `Ubuntu clang version 21.1.8 (6ubuntu1)` | **V:** `V 0.5.3 bab8291`
 - **Experimental Order:** `counterbalanced_latin_square` (seed `20260401`)
 
 ### Deterministic VT Payloads
@@ -22,7 +22,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 ## Platform: Linux (`ubuntu-26.04`)
 
 - **Host / OS:** `Linux 7.0.0-1024-azure` (`x86_64`)
-- **CPU / RAM:** `AMD EPYC 9V45 96-Core Processor` (4 cores) | `15983.0 MiB`
+- **CPU / RAM:** `AMD EPYC 7763 64-Core Processor` (4 cores) | `15983.0 MiB`
 - **Display / Renderer:** `x11` (`display_backend=xvfb`, `gl_renderer=llvmpipe (LLVM 22.1.2, 256 bits)`, `software_gl=true`)
 - **Cgroup Throttling:** `cgroup_throttled=false` (cpu=`max 100000`, mem=`max`)
 
@@ -32,15 +32,15 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Classification | Version | Cold p50 | Warm n | Warm p50 | Warm p95 | Warm p99 | Warm 95% CI | First Frame p50 |
 |---|---|---|---:|---:|---:|---:|---:|---|---:|
-| `witty` | `PASS` | `Witty 0.0.14` | 46.059 | 10 | 10.941 | 11.404 | 11.404 | [10.630, 11.167] | 189.910 |
-| `ghostty` | `PASS` | `Ghostty 1.4.0` | 861.752 | 10 | 265.240 | 274.765 | 274.765 | [257.035, 269.252] | `UNSUPPORTED` |
-| `kitty` | `PASS` | `kitty 0.45.0 created by Kovid Goyal` | 684.077 | 10 | 530.328 | 540.395 | 540.395 | [520.663, 535.949] | `UNSUPPORTED` |
-| `alacritty` | `PASS` | `alacritty 0.16.1` | 98.397 | 10 | 56.544 | 58.648 | 58.648 | [55.799, 57.656] | `UNSUPPORTED` |
+| `witty` | `PASS` | `Witty 0.0.15` | 48.225 | 10 | 14.541 | 15.877 | 15.877 | [14.076, 14.975] | 277.875 |
+| `ghostty` | `PASS` | `Ghostty 1.4.0` | 1212.358 | 10 | 385.579 | 392.339 | 392.339 | [384.174, 389.289] | `UNSUPPORTED` |
+| `kitty` | `PASS` | `kitty 0.45.0 created by Kovid Goyal` | 1352.823 | 10 | 862.527 | 890.673 | 890.673 | [852.776, 871.708] | `UNSUPPORTED` |
+| `alacritty` | `PASS` | `alacritty 0.16.1` | 124.006 | 10 | 81.849 | 93.395 | 93.395 | [80.195, 85.645] | `UNSUPPORTED` |
 | `wezterm` | `SKIPPED` (wezterm executable not found on PATH or standard install paths) | `n/a` | n/a | 0 | n/a | n/a | n/a | n/a | `NOT_RUN` |
-| `foot` | `PASS` | `foot version: 1.25.0 +pgo +ime +graphemes -assertions` | 24.490 | 10 | 8.509 | 8.749 | 8.749 | [8.381, 8.659] | `UNSUPPORTED` |
+| `foot` | `PASS` | `foot version: 1.25.0 +pgo +ime +graphemes -assertions` | 29.352 | 10 | 12.304 | 13.301 | 13.301 | [12.122, 12.644] | `UNSUPPORTED` |
 | `footclient` | `PASS` | `footclient version: 1.25.0 +pgo +ime +graphemes -assertions` | n/a | 0 | n/a | n/a | n/a | [n/a, n/a] | `NOT_RUN` |
-| `xterm` | `PASS` | `XTerm(407)` | 74.965 | 10 | 17.185 | 18.150 | 18.150 | [16.830, 17.463] | `UNSUPPORTED` |
-| `st` | `PASS` | `/usr/bin/st 0.9.3` | 55.709 | 10 | 15.350 | 16.024 | 16.024 | [15.101, 15.674] | `UNSUPPORTED` |
+| `xterm` | `PASS` | `XTerm(407)` | 198.716 | 10 | 26.071 | 27.200 | 27.200 | [25.429, 26.633] | `UNSUPPORTED` |
+| `st` | `PASS` | `/usr/bin/st 0.9.3` | 39.090 | 10 | 23.383 | 24.011 | 24.011 | [23.172, 23.712] | `UNSUPPORTED` |
 | `rio` | `SKIPPED` (rio executable not found on PATH or standard install paths) | `n/a` | n/a | 0 | n/a | n/a | n/a | n/a | `NOT_RUN` |
 | `tmux` | `PASS` | `tmux 3.6` | n/a | 0 | n/a | n/a | n/a | [n/a, n/a] | `NOT_RUN` |
 
@@ -48,15 +48,15 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | `dense_ascii` | `sgr_color_flood` | `unicode_grapheme` | `alt_screen_tui` |
 |---|---:|---:|---:|---:|
-| `witty` | 79.199 MiB/s (252.529 ms) | 54.137 MiB/s (184.716 ms) | 28.641 MiB/s (174.572 ms) | 94.272 MiB/s (53.038 ms) |
-| `ghostty` | 85.964 MiB/s (232.656 ms) | 33.054 MiB/s (302.534 ms) | 26.074 MiB/s (191.761 ms) | 81.959 MiB/s (61.006 ms) |
-| `kitty` | 45.436 MiB/s (440.180 ms) | 51.511 MiB/s (194.134 ms) | 31.884 MiB/s (156.817 ms) | 46.869 MiB/s (106.681 ms) |
-| `alacritty` | 59.236 MiB/s (337.634 ms) | 91.845 MiB/s (108.879 ms) | 66.782 MiB/s (74.871 ms) | 89.842 MiB/s (55.653 ms) |
+| `witty` | 81.872 MiB/s (244.285 ms) | 54.080 MiB/s (184.911 ms) | 34.408 MiB/s (145.315 ms) | 51.640 MiB/s (96.824 ms) |
+| `ghostty` | 68.113 MiB/s (293.631 ms) | 29.177 MiB/s (342.735 ms) | 21.330 MiB/s (234.414 ms) | 26.087 MiB/s (191.664 ms) |
+| `kitty` | 24.367 MiB/s (820.797 ms) | 27.960 MiB/s (357.656 ms) | 18.234 MiB/s (274.216 ms) | 25.937 MiB/s (192.778 ms) |
+| `alacritty` | 32.202 MiB/s (621.079 ms) | 45.173 MiB/s (221.371 ms) | 38.871 MiB/s (128.629 ms) | 46.393 MiB/s (107.775 ms) |
 | `wezterm` | SKIPPED | SKIPPED | SKIPPED | SKIPPED |
-| `foot` | 115.760 MiB/s (172.771 ms) | 134.745 MiB/s (74.214 ms) | 70.033 MiB/s (71.395 ms) | 170.149 MiB/s (29.386 ms) |
+| `foot` | 64.474 MiB/s (310.202 ms) | 68.018 MiB/s (147.020 ms) | 37.358 MiB/s (133.839 ms) | 78.408 MiB/s (63.769 ms) |
 | `footclient` | n/a | n/a | n/a | n/a |
-| `xterm` | 43.835 MiB/s (456.259 ms) | 7.922 MiB/s (1262.242 ms) | 40.641 MiB/s (123.028 ms) | 9.279 MiB/s (538.880 ms) |
-| `st` | 66.038 MiB/s (302.855 ms) | 74.164 MiB/s (134.836 ms) | 70.727 MiB/s (70.694 ms) | 62.004 MiB/s (80.640 ms) |
+| `xterm` | 23.547 MiB/s (849.368 ms) | 4.208 MiB/s (2376.571 ms) | 20.680 MiB/s (241.775 ms) | 4.971 MiB/s (1005.913 ms) |
+| `st` | 37.460 MiB/s (533.903 ms) | 42.643 MiB/s (234.507 ms) | 41.590 MiB/s (120.222 ms) | 34.313 MiB/s (145.717 ms) |
 | `rio` | SKIPPED | SKIPPED | SKIPPED | SKIPPED |
 | `tmux` | n/a | n/a | n/a | n/a |
 
@@ -64,15 +64,15 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Idle CPU % | Wakeups/s | Idle RSS (MiB) | Idle PSS (MiB) | Post-100k RSS (MiB) | Post-100k PSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `witty` | 0.000 | 12.333 | 189.719 | 159.271 | 195.566 | 164.919 |
-| `ghostty` | 6.000 | 91.998 | 245.723 | 208.656 | 258.641 | 221.574 |
-| `kitty` | 0.000 | 11.333 | 184.805 | 147.570 | 552.109 | 514.823 |
-| `alacritty` | 0.000 | 10.000 | 126.668 | 95.672 | 409.336 | 378.340 |
+| `witty` | 0.000 | 12.333 | 189.656 | 159.005 | 197.148 | 166.306 |
+| `ghostty` | 10.666 | 89.997 | 249.090 | 211.890 | 267.137 | 229.937 |
+| `kitty` | 0.000 | 11.333 | 185.633 | 148.320 | 552.930 | 515.566 |
+| `alacritty` | 0.000 | 10.000 | 127.012 | 95.884 | 409.668 | 378.540 |
 | `wezterm` | `NOT_RUN` | n/a | n/a | n/a | n/a | n/a |
-| `foot` | 0.000 | 10.000 | 21.914 | 15.085 | 273.898 | 267.069 |
+| `foot` | 0.000 | 10.000 | 21.844 | 14.896 | 273.809 | 266.861 |
 | `footclient` | `NOT_RUN` | n/a | n/a | n/a | n/a | n/a |
-| `xterm` | 0.000 | 10.000 | 13.035 | 7.018 | 341.930 | 335.912 |
-| `st` | 0.000 | 10.000 | 14.258 | 7.913 | 15.227 | 8.882 |
+| `xterm` | 0.000 | 10.000 | 12.945 | 6.920 | 341.840 | 335.814 |
+| `st` | 0.000 | 10.000 | 13.930 | 7.692 | 14.902 | 8.665 |
 | `rio` | `NOT_RUN` | n/a | n/a | n/a | n/a | n/a |
 | `tmux` | `NOT_RUN` | n/a | n/a | n/a | n/a | n/a |
 
@@ -80,14 +80,14 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | 1k RSS | 100k RSS | 1M RSS | 10M RSS |
 |---|---:|---:|---:|---:|
-| `witty` | 193.504 MiB | 195.703 MiB | 198.500 MiB | n/a |
-| `ghostty` | 254.938 MiB | 265.176 MiB | 266.035 MiB | n/a |
-| `kitty` | 189.301 MiB | 552.871 MiB | 3849.480 MiB | n/a |
-| `alacritty` | 132.895 MiB | 409.184 MiB | `UNSUPPORTED` | n/a |
+| `witty` | 193.520 MiB | 197.684 MiB | 198.676 MiB | n/a |
+| `ghostty` | 258.789 MiB | 263.590 MiB | 266.375 MiB | n/a |
+| `kitty` | 189.020 MiB | 552.555 MiB | 3849.434 MiB | n/a |
+| `alacritty` | 132.703 MiB | 409.684 MiB | `UNSUPPORTED` | n/a |
 | `wezterm` | n/a | n/a | n/a | n/a |
-| `foot` | 25.551 MiB | 274.184 MiB | 2533.297 MiB | n/a |
+| `foot` | 25.152 MiB | 274.184 MiB | 2533.094 MiB | n/a |
 | `footclient` | n/a | n/a | n/a | n/a |
-| `xterm` | 17.004 MiB | 341.805 MiB | 3294.383 MiB | n/a |
+| `xterm` | 17.039 MiB | 341.855 MiB | 3294.449 MiB | n/a |
 | `st` | `UNSUPPORTED` | `UNSUPPORTED` | `UNSUPPORTED` | n/a |
 | `rio` | n/a | n/a | n/a | n/a |
 | `tmux` | n/a | n/a | n/a | n/a |
@@ -96,7 +96,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Binary Size | Bundle / Prefix Size | Archive Size |
 |---|---:|---:|---:|
-| `witty` | 27,456,480 (26.18 MiB) | 0 (0.00 MiB) | 18,745,135 (17.88 MiB) |
+| `witty` | 27,493,112 (26.22 MiB) | 0 (0.00 MiB) | 18,783,494 (17.91 MiB) |
 | `ghostty` | 29,374,944 (28.01 MiB) | 35,415,090 (33.77 MiB) | n/a |
 | `kitty` | 84,432 (0.08 MiB) | 31,224,388 (29.78 MiB) | n/a |
 | `alacritty` | 8,734,232 (8.33 MiB) | 8,807,459 (8.40 MiB) | n/a |
@@ -112,33 +112,33 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Classification | Server Cold Init (ms) | Client First Window (ms) | Client Subsequent p50 (ms) | Daemon RSS (MiB) | Clients RSS (MiB) | Total RSS (MiB) | Marginal/Window RSS (MiB) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
-| `witty` | `PASS` | 35.822 | 79.483 | 16.579 | 195.391 | 11.938 | 207.328 | 189.855 |
-| `footclient` | `PASS` | 25.740 | 1.876 | 1.830 | 22.125 | 1.496 | 23.621 | 15.000 |
-| `tmux` | `PASS` | 16.809 | 7.663 | 6.378 | 4.480 | 7.281 | 11.762 | -0.352 |
+| `witty` | `PASS` | 36.048 | 107.784 | 23.862 | 195.398 | 12.102 | 207.500 | 189.676 |
+| `footclient` | `PASS` | 31.069 | 2.629 | 2.590 | 21.980 | 1.496 | 23.477 | 15.020 |
+| `tmux` | `PASS` | 20.275 | 10.124 | 9.108 | 4.508 | 7.695 | 12.203 | 0.063 |
 
 ### Supplementary Witty Internal Microbenchmarks (`witty-bench`)
 
 | Benchmark | Classification | n | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (MiB/s) |
 |---|---|---:|---:|---:|---:|---:|
-| `codepoint-width:simd` | `PASS` | 5 | 10.515 | 10.758 | 10.758 | 475.511 |
-| `screen-clone:clone` | `PASS` | 5 | 57.301 | 58.275 | 58.275 | n/a |
-| `terminal-parser:dense_ascii` | `PASS` | 5 | 102.835 | 232.826 | 232.826 | 194.486 |
-| `terminal-stream:alt_screen_tui` | `PASS` | 5 | 20.201 | 20.519 | 20.519 | 247.512 |
-| `terminal-stream:alt_screen_tui:max_scrollback=0` | `PASS` | 5 | 20.103 | 20.370 | 20.370 | 248.719 |
-| `terminal-stream:alt_screen_tui:max_scrollback=100000` | `PASS` | 5 | 19.549 | 20.351 | 20.351 | 255.768 |
-| `terminal-stream:alt_screen_tui:max_scrollback=1000000` | `PASS` | 5 | 19.588 | 20.795 | 20.795 | 255.258 |
-| `terminal-stream:dense_ascii` | `PASS` | 5 | 27.333 | 27.708 | 27.708 | 731.716 |
-| `terminal-stream:dense_ascii:max_scrollback=0` | `PASS` | 5 | 21.996 | 22.203 | 22.203 | 909.256 |
-| `terminal-stream:dense_ascii:max_scrollback=100000` | `PASS` | 5 | 26.272 | 26.375 | 26.375 | 761.267 |
-| `terminal-stream:dense_ascii:max_scrollback=1000000` | `PASS` | 5 | 26.811 | 34.250 | 34.250 | 745.962 |
-| `terminal-stream:sgr_color_flood` | `PASS` | 5 | 59.938 | 61.270 | 61.270 | 166.839 |
-| `terminal-stream:sgr_color_flood:max_scrollback=0` | `PASS` | 5 | 53.539 | 55.034 | 55.034 | 186.780 |
-| `terminal-stream:sgr_color_flood:max_scrollback=100000` | `PASS` | 5 | 58.555 | 58.771 | 58.771 | 170.780 |
-| `terminal-stream:sgr_color_flood:max_scrollback=1000000` | `PASS` | 5 | 58.629 | 62.044 | 62.044 | 170.564 |
-| `terminal-stream:unicode_grapheme` | `PASS` | 5 | 80.581 | 81.657 | 81.657 | 62.049 |
-| `terminal-stream:unicode_grapheme:max_scrollback=0` | `PASS` | 5 | 226.655 | 249.476 | 249.476 | 22.060 |
-| `terminal-stream:unicode_grapheme:max_scrollback=100000` | `PASS` | 5 | 88.735 | 102.618 | 102.618 | 56.348 |
-| `terminal-stream:unicode_grapheme:max_scrollback=1000000` | `PASS` | 5 | 82.414 | 86.410 | 86.410 | 60.669 |
+| `codepoint-width:simd` | `PASS` | 5 | 22.673 | 22.744 | 22.744 | 220.527 |
+| `screen-clone:clone` | `PASS` | 5 | 91.993 | 92.460 | 92.460 | n/a |
+| `terminal-parser:dense_ascii` | `PASS` | 5 | 168.844 | 358.489 | 358.489 | 118.453 |
+| `terminal-stream:alt_screen_tui` | `PASS` | 5 | 37.053 | 38.117 | 38.117 | 134.942 |
+| `terminal-stream:alt_screen_tui:max_scrollback=0` | `PASS` | 5 | 36.948 | 38.286 | 38.286 | 135.325 |
+| `terminal-stream:alt_screen_tui:max_scrollback=100000` | `PASS` | 5 | 37.302 | 38.300 | 38.300 | 134.041 |
+| `terminal-stream:alt_screen_tui:max_scrollback=1000000` | `PASS` | 5 | 38.142 | 38.352 | 38.352 | 131.089 |
+| `terminal-stream:dense_ascii` | `PASS` | 5 | 62.607 | 63.551 | 63.551 | 319.453 |
+| `terminal-stream:dense_ascii:max_scrollback=0` | `PASS` | 5 | 48.103 | 49.058 | 49.058 | 415.774 |
+| `terminal-stream:dense_ascii:max_scrollback=100000` | `PASS` | 5 | 63.593 | 63.703 | 63.703 | 314.500 |
+| `terminal-stream:dense_ascii:max_scrollback=1000000` | `PASS` | 5 | 62.282 | 65.421 | 65.421 | 321.120 |
+| `terminal-stream:sgr_color_flood` | `PASS` | 5 | 77.786 | 79.982 | 79.982 | 128.558 |
+| `terminal-stream:sgr_color_flood:max_scrollback=0` | `PASS` | 5 | 89.650 | 93.255 | 93.255 | 111.545 |
+| `terminal-stream:sgr_color_flood:max_scrollback=100000` | `PASS` | 5 | 77.597 | 78.577 | 78.577 | 128.871 |
+| `terminal-stream:sgr_color_flood:max_scrollback=1000000` | `PASS` | 5 | 77.433 | 78.480 | 78.480 | 129.144 |
+| `terminal-stream:unicode_grapheme` | `PASS` | 5 | 74.976 | 77.136 | 77.136 | 66.688 |
+| `terminal-stream:unicode_grapheme:max_scrollback=0` | `PASS` | 5 | 77.076 | 77.631 | 77.631 | 64.871 |
+| `terminal-stream:unicode_grapheme:max_scrollback=100000` | `PASS` | 5 | 75.453 | 75.834 | 75.834 | 66.266 |
+| `terminal-stream:unicode_grapheme:max_scrollback=1000000` | `PASS` | 5 | 75.503 | 77.514 | 77.514 | 66.223 |
 
 ## Platform: macOS (`macos-15`)
 
@@ -147,7 +147,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 ## Platform: Windows (`windows-2022`)
 
 - **Host / OS:** `Windows 10.0` (`AMD64`)
-- **CPU / RAM:** `AMD EPYC 9V45 96-Core Processor` (4 cores) | `16378.7 MiB`
+- **CPU / RAM:** `AMD EPYC 7763 64-Core Processor` (4 cores) | `16378.7 MiB`
 - **Display / Renderer:** `win32_wgl` (`display_backend=native_windows`, `gl_renderer=Mesa llvmpipe (WGL)`, `software_gl=true`)
 - **Cgroup Throttling:** `cgroup_throttled=false` (cpu=`n/a`, mem=`n/a`)
 
@@ -158,7 +158,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Classification | Version | Cold p50 | Warm n | Warm p50 | Warm p95 | Warm p99 | Warm 95% CI | First Frame p50 |
 |---|---|---|---:|---:|---:|---:|---:|---|---:|
-| `witty` | `PASS` | `Witty 0.0.14` | 47.170 | 10 | 47.817 | 50.772 | 50.772 | [46.508, 49.163] | 583.917 |
+| `witty` | `PASS` | `Witty 0.0.15` | 58.971 | 10 | 60.708 | 61.685 | 61.685 | [60.244, 61.050] | 879.939 |
 | `ghostty` | `UNSUPPORTED` (ghostty executable not found on PATH or standard install paths) | `n/a` | n/a | 0 | n/a | n/a | n/a | n/a | `NOT_RUN` |
 | `kitty` | `UNSUPPORTED` (kitty executable not found on PATH or standard install paths) | `n/a` | n/a | 0 | n/a | n/a | n/a | n/a | `NOT_RUN` |
 | `alacritty` | `FAIL` (alacritty exited 1: Error: Render(Other("OpenGL error requesting shader version: invalid enum"))) | `alacritty 0.17.0 (94e7c88)` | n/a | 0 | n/a | n/a | n/a | n/a | `UNSUPPORTED` |
@@ -174,7 +174,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | `dense_ascii` | `sgr_color_flood` | `unicode_grapheme` | `alt_screen_tui` |
 |---|---:|---:|---:|---:|
-| `witty` | 2.396 MiB/s (8346.824 ms) | 6.051 MiB/s (1652.707 ms) | 2.265 MiB/s (2207.384 ms) | 8.698 MiB/s (574.813 ms) |
+| `witty` | n/a | n/a | n/a | n/a |
 | `ghostty` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
 | `kitty` | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED | UNSUPPORTED |
 | `alacritty` | FAIL | FAIL | FAIL | FAIL |
@@ -190,7 +190,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Idle CPU % | Wakeups/s | Idle RSS (MiB) | Idle PSS (MiB) | Post-100k RSS (MiB) | Post-100k PSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `witty` | 9.896 | n/a | 174.758 | n/a | 176.684 | n/a |
+| `witty` | 14.060 | n/a | 178.266 | n/a | 196.406 | n/a |
 | `ghostty` | `NOT_RUN` | n/a | n/a | n/a | n/a | n/a |
 | `kitty` | `NOT_RUN` | n/a | n/a | n/a | n/a | n/a |
 | `alacritty` | `FAIL` | n/a | n/a | n/a | n/a | n/a |
@@ -206,7 +206,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | 1k RSS | 100k RSS | 1M RSS | 10M RSS |
 |---|---:|---:|---:|---:|
-| `witty` | 176.652 MiB | 176.266 MiB | 176.949 MiB | n/a |
+| `witty` | 180.172 MiB | 192.531 MiB | `FAIL` | n/a |
 | `ghostty` | n/a | n/a | n/a | n/a |
 | `kitty` | n/a | n/a | n/a | n/a |
 | `alacritty` | n/a | n/a | n/a | n/a |
@@ -222,7 +222,7 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Terminal | Binary Size | Bundle / Prefix Size | Archive Size |
 |---|---:|---:|---:|
-| `witty` | 31,875,584 (30.40 MiB) | 0 (0.00 MiB) | 45,059,864 (42.97 MiB) |
+| `witty` | 31,803,904 (30.33 MiB) | 0 (0.00 MiB) | 45,050,639 (42.96 MiB) |
 | `ghostty` | n/a | n/a | n/a |
 | `kitty` | n/a | n/a | n/a |
 | `alacritty` | 6,003,200 (5.73 MiB) | n/a | n/a |
@@ -244,25 +244,25 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 
 | Benchmark | Classification | n | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (MiB/s) |
 |---|---|---:|---:|---:|---:|---:|
-| `codepoint-width:simd` | `PASS` | 5 | 13.668 | 14.229 | 14.229 | 365.818 |
-| `screen-clone:clone` | `PASS` | 5 | 58.392 | 62.040 | 62.040 | n/a |
-| `terminal-parser:dense_ascii` | `PASS` | 5 | 128.875 | 248.348 | 248.348 | 155.189 |
-| `terminal-stream:alt_screen_tui` | `PASS` | 5 | 23.903 | 24.226 | 24.226 | 209.179 |
-| `terminal-stream:alt_screen_tui:max_scrollback=0` | `PASS` | 5 | 24.021 | 24.314 | 24.314 | 208.151 |
-| `terminal-stream:alt_screen_tui:max_scrollback=100000` | `PASS` | 5 | 24.624 | 25.309 | 25.309 | 203.054 |
-| `terminal-stream:alt_screen_tui:max_scrollback=1000000` | `PASS` | 5 | 23.779 | 24.115 | 24.115 | 210.270 |
-| `terminal-stream:dense_ascii` | `PASS` | 5 | 31.425 | 31.846 | 31.846 | 636.436 |
-| `terminal-stream:dense_ascii:max_scrollback=0` | `PASS` | 5 | 29.974 | 30.112 | 30.112 | 667.245 |
-| `terminal-stream:dense_ascii:max_scrollback=100000` | `PASS` | 5 | 31.910 | 33.264 | 33.264 | 626.763 |
-| `terminal-stream:dense_ascii:max_scrollback=1000000` | `PASS` | 5 | 31.241 | 32.219 | 32.219 | 640.184 |
-| `terminal-stream:sgr_color_flood` | `PASS` | 5 | 54.362 | 54.937 | 54.937 | 183.952 |
-| `terminal-stream:sgr_color_flood:max_scrollback=0` | `PASS` | 5 | 56.814 | 58.132 | 58.132 | 176.013 |
-| `terminal-stream:sgr_color_flood:max_scrollback=100000` | `PASS` | 5 | 54.843 | 55.810 | 55.810 | 182.339 |
-| `terminal-stream:sgr_color_flood:max_scrollback=1000000` | `PASS` | 5 | 55.175 | 59.448 | 59.448 | 181.242 |
-| `terminal-stream:unicode_grapheme` | `PASS` | 5 | 73.107 | 73.808 | 73.808 | 68.393 |
-| `terminal-stream:unicode_grapheme:max_scrollback=0` | `PASS` | 5 | 230.183 | 235.807 | 235.807 | 21.722 |
-| `terminal-stream:unicode_grapheme:max_scrollback=100000` | `PASS` | 5 | 72.618 | 73.542 | 73.542 | 68.853 |
-| `terminal-stream:unicode_grapheme:max_scrollback=1000000` | `PASS` | 5 | 73.676 | 76.878 | 76.878 | 67.865 |
+| `codepoint-width:simd` | `PASS` | 5 | 24.863 | 25.252 | 25.252 | 201.102 |
+| `screen-clone:clone` | `PASS` | 5 | 85.389 | 94.407 | 94.407 | n/a |
+| `terminal-parser:dense_ascii` | `PASS` | 5 | 240.307 | 441.969 | 441.969 | 83.227 |
+| `terminal-stream:alt_screen_tui` | `PASS` | 5 | 41.021 | 41.210 | 41.210 | 121.889 |
+| `terminal-stream:alt_screen_tui:max_scrollback=0` | `PASS` | 5 | 41.095 | 42.748 | 42.748 | 121.669 |
+| `terminal-stream:alt_screen_tui:max_scrollback=100000` | `PASS` | 5 | 41.048 | 41.632 | 41.632 | 121.809 |
+| `terminal-stream:alt_screen_tui:max_scrollback=1000000` | `PASS` | 5 | 41.569 | 42.024 | 42.024 | 120.282 |
+| `terminal-stream:dense_ascii` | `PASS` | 5 | 59.372 | 64.455 | 64.455 | 336.859 |
+| `terminal-stream:dense_ascii:max_scrollback=0` | `PASS` | 5 | 53.355 | 53.595 | 53.595 | 374.848 |
+| `terminal-stream:dense_ascii:max_scrollback=100000` | `PASS` | 5 | 58.996 | 59.251 | 59.251 | 339.006 |
+| `terminal-stream:dense_ascii:max_scrollback=1000000` | `PASS` | 5 | 58.559 | 59.154 | 59.154 | 341.536 |
+| `terminal-stream:sgr_color_flood` | `PASS` | 5 | 74.106 | 74.391 | 74.391 | 134.942 |
+| `terminal-stream:sgr_color_flood:max_scrollback=0` | `PASS` | 5 | 89.099 | 90.387 | 90.387 | 112.235 |
+| `terminal-stream:sgr_color_flood:max_scrollback=100000` | `PASS` | 5 | 73.632 | 79.720 | 79.720 | 135.811 |
+| `terminal-stream:sgr_color_flood:max_scrollback=1000000` | `PASS` | 5 | 74.530 | 77.128 | 77.128 | 134.174 |
+| `terminal-stream:unicode_grapheme` | `PASS` | 5 | 76.873 | 77.653 | 77.653 | 65.042 |
+| `terminal-stream:unicode_grapheme:max_scrollback=0` | `PASS` | 5 | 81.760 | 82.350 | 82.350 | 61.155 |
+| `terminal-stream:unicode_grapheme:max_scrollback=100000` | `PASS` | 5 | 77.455 | 78.931 | 78.931 | 64.554 |
+| `terminal-stream:unicode_grapheme:max_scrollback=1000000` | `PASS` | 5 | 76.953 | 77.073 | 77.073 | 64.975 |
 
 ## Methodology Caveats
 
