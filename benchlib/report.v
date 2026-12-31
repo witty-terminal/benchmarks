@@ -577,15 +577,29 @@ fn render_platform_section_v3(plat_name string, plat map[string]json2.Any) []str
 			continue
 		}
 		vt := (entry['vt_throughput'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		vt_status := get_str(entry, 'vt_throughput_status', '')
+		vt_cls := get_str(entry, 'vt_throughput_classification', '')
+		vt_reason := get_str(entry, 'vt_throughput_skip_reason', '')
+		vt_empty_cell := if vt_status == 'failed' || vt_cls in ['FAIL', 'BLOCKED'] {
+			label := if vt_cls == 'BLOCKED' { 'BLOCKED' } else { 'FAIL' }
+			reason_l := vt_reason.to_lower()
+			if reason_l.contains('timed out') || reason_l.contains('timeout') {
+				'${label} (timeout)'
+			} else {
+				label
+			}
+		} else {
+			'n/a'
+		}
 		mut cells := []string{}
 		for wl_name in ['dense_ascii', 'sgr_color_flood', 'unicode_grapheme', 'alt_screen_tui'] {
 			wl_any := vt[wl_name] or {
-				cells << 'n/a'
+				cells << vt_empty_cell
 				continue
 			}
 			wl := wl_any.as_map()
 			if (wl['n'] or { json2.Any(0) }).int() == 0 {
-				cells << 'n/a'
+				cells << vt_empty_cell
 			} else {
 				cells << '${fmt_3(wl, "median_mib_per_sec")} MiB/s (${fmt_3(wl, "p50_ms")} ms)'
 			}
@@ -750,15 +764,29 @@ fn render_platform_section_v4(plat_name string, plat map[string]json2.Any) []str
 			continue
 		}
 		vt := (entry['vt_throughput'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		vt_status := get_str(entry, 'vt_throughput_status', '')
+		vt_cls := get_str(entry, 'vt_throughput_classification', '')
+		vt_reason := get_str(entry, 'vt_throughput_skip_reason', '')
+		vt_empty_cell := if vt_status == 'failed' || vt_cls in ['FAIL', 'BLOCKED'] {
+			label := if vt_cls == 'BLOCKED' { 'BLOCKED' } else { 'FAIL' }
+			reason_l := vt_reason.to_lower()
+			if reason_l.contains('timed out') || reason_l.contains('timeout') {
+				'${label} (timeout)'
+			} else {
+				label
+			}
+		} else {
+			'n/a'
+		}
 		mut cells := []string{}
 		for wl_name in ['dense_ascii', 'sgr_color_flood', 'unicode_grapheme', 'alt_screen_tui'] {
 			wl_any := vt[wl_name] or {
-				cells << 'n/a'
+				cells << vt_empty_cell
 				continue
 			}
 			wl := wl_any.as_map()
 			if (wl['n'] or { json2.Any(0) }).int() == 0 {
-				cells << 'n/a'
+				cells << vt_empty_cell
 			} else {
 				cells << '${fmt_3(wl, "median_mib_per_sec")} MiB/s (${fmt_3(wl, "p50_ms")} ms)'
 			}

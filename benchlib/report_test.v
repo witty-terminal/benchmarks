@@ -287,3 +287,48 @@ fn test_merge_platform_reports_with_wayland_hydrates_foot_and_footclient() {
 	assert (m_fc['architecture_category'] or { json2.Any('') }).str() == 'server_client'
 	assert !(m_fc['server_client'] or { json2.Any(json2.Null{}) } is json2.Null)
 }
+
+fn test_render_benchmarks_markdown_surfaces_failed_vt_throughput() {
+	mut report := make_mock_v4_platform_report('linux', 0.0)
+	mut plats := (report['platforms'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut lin := (plats['linux'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	mut terms := (lin['terminals'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+
+	mut witty := (terms['witty'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	witty['vt_throughput'] = json2.Any(map[string]json2.Any{})
+	witty['vt_throughput_status'] = json2.Any('failed')
+	witty['vt_throughput_classification'] = json2.Any('FAIL')
+	witty['vt_throughput_skip_reason'] = json2.Any('vt_throughput timed out after 180s')
+	terms['witty'] = json2.Any(witty)
+
+	mut foot := (terms['foot'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	foot['vt_throughput'] = json2.Any(map[string]json2.Any{})
+	foot['vt_throughput_status'] = json2.Any('failed')
+	foot['vt_throughput_classification'] = json2.Any('FAIL')
+	foot['vt_throughput_skip_reason'] = json2.Any('vt_throughput driver exited 1: boom')
+	terms['foot'] = json2.Any(foot)
+
+	mut xterm := (terms['xterm'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	xterm['vt_throughput'] = json2.Any(map[string]json2.Any{})
+	xterm['vt_throughput_status'] = json2.Any('blocked')
+	xterm['vt_throughput_classification'] = json2.Any('BLOCKED')
+	xterm['vt_throughput_skip_reason'] = json2.Any('runner blocked')
+	terms['xterm'] = json2.Any(xterm)
+
+	lin['terminals'] = json2.Any(terms)
+	plats['linux'] = json2.Any(lin)
+	report['platforms'] = json2.Any(plats)
+
+	merged := merge_platform_reports(report, none, none, none, false) or {
+		assert false, err.msg()
+		return
+	}
+	md := render_benchmarks_markdown(merged) or {
+		assert false, err.msg()
+		return
+	}
+	assert md.contains('| `witty` | FAIL (timeout) | FAIL (timeout) | FAIL (timeout) | FAIL (timeout) |')
+	assert md.contains('| `foot` | FAIL | FAIL | FAIL | FAIL |')
+	assert md.contains('| `xterm` | BLOCKED | BLOCKED | BLOCKED | BLOCKED |')
+	assert !md.contains('| `witty` | n/a | n/a | n/a | n/a |')
+}
