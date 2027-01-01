@@ -643,6 +643,16 @@ fn render_platform_section_v3(plat_name string, plat map[string]json2.Any) []str
 		sz := (entry['size'] or { json2.Any(map[string]json2.Any{}) }).as_map()
 		lines << '| `${tid}` | ${fmt_bytes_mib(sz, "binary_bytes")} | ${fmt_bytes_mib(sz, "bundle_or_prefix_bytes")} | ${fmt_bytes_mib(sz, "tarball_bytes")} |'
 	}
+	if 'kitty' in terminals {
+		kitty_sz := (terminals['kitty'] or { json2.Any(map[string]json2.Any{}) }).as_map()['size'] or {
+			json2.Any(map[string]json2.Any{})
+		}
+		kitty_bin := kitty_sz.as_map()['binary_bytes'] or { json2.Any(json2.Null{}) }
+		if kitty_bin !is json2.Null && kitty_bin.i64() > 0 {
+			lines << ''
+			lines << '> Note: `kitty` Binary Size reflects its thin Python launcher stub (excluding the Python runtime, frameworks, and bundled libraries), unlike self-contained native executables such as `witty` and `ghostty`.'
+		}
+	}
 
 	mut sc_rows := []string{}
 	for tid in terminal_order {
@@ -850,6 +860,16 @@ fn render_platform_section_v4(plat_name string, plat map[string]json2.Any) []str
 		entry := entry_any.as_map()
 		sz := (entry['size'] or { json2.Any(map[string]json2.Any{}) }).as_map()
 		lines << '| `${tid}` | ${fmt_bytes_mib(sz, "binary_bytes")} | ${fmt_bytes_mib(sz, "bundle_or_prefix_bytes")} | ${fmt_bytes_mib(sz, "tarball_bytes")} |'
+	}
+	if 'kitty' in terminals {
+		kitty_sz := (terminals['kitty'] or { json2.Any(map[string]json2.Any{}) }).as_map()['size'] or {
+			json2.Any(map[string]json2.Any{})
+		}
+		kitty_bin := kitty_sz.as_map()['binary_bytes'] or { json2.Any(json2.Null{}) }
+		if kitty_bin !is json2.Null && kitty_bin.i64() > 0 {
+			lines << ''
+			lines << '> Note: `kitty` Binary Size reflects its thin Python launcher stub (excluding the Python runtime, frameworks, and bundled libraries), unlike self-contained native executables such as `witty` and `ghostty`.'
+		}
 	}
 
 	mut sc_rows := []string{}

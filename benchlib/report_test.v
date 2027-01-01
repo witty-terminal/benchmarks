@@ -218,6 +218,11 @@ fn test_existing_results_latest_json_validates_cleanly() {
 			assert false, err.msg()
 			return
 		}
+		md := render_benchmarks_markdown(parsed.as_map()) or {
+			assert false, err.msg()
+			return
+		}
+		assert md.contains('thin Python launcher stub')
 	}
 }
 
