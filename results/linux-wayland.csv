@@ -1,8 +1,8 @@
 platform,terminal,status,classification,cgroup_throttled,version,binary_bytes,bundle_or_prefix_bytes,startup_cold_p50_ms,startup_warm_p50_ms,startup_warm_p95_ms,startup_warm_p99_ms,startup_warm_ci95_low_ms,startup_warm_ci95_high_ms,first_frame_p50_ms,vt_dense_ascii_mib_s,vt_sgr_color_flood_mib_s,vt_unicode_grapheme_mib_s,vt_alt_screen_tui_mib_s,idle_cpu_pct,idle_wakeups_per_sec,mem_idle_rss_mib,mem_idle_pss_mib,mem_100k_rss_mib,mem_100k_pss_mib,scrollback_1m_rss_mib,scrollback_10m_rss_mib
 linux,footclient,ok,PASS,false,footclient version: 1.25.0 +pgo +ime +graphemes -assertions,31176,622953,,,,,,,,,,,,,,,,,,,
 linux,tmux,ok,PASS,false,tmux 3.6,1209016,1276491,,,,,,,,,,,,,,,,,,,
-linux,witty,ok,PASS,false,Witty 0.0.15,20353216,0,48.462,15.598,15.987,15.987,15.225,15.784,76.405,165.564,130.417,59.572,133.958,0,12.333,36.613,27.461,42.961,33.809,44.18,
-linux,ghostty,ok,PASS,false,Ghostty 1.4.0,29374944,35415090,662.679,356.16,359.862,359.862,355.098,357.687,,67.402,27.321,19.78,31.406,9.666,86.331,255.715,238.88,264.352,247.517,267.563,
-linux,kitty,ok,PASS,false,kitty 0.45.0 created by Kovid Goyal,84432,31224388,860.546,816.281,823.049,823.049,812.879,818.068,,21.751,18.488,16.632,19.473,0,10.333,189.852,171.016,624.234,605.398,4525.523,
-linux,alacritty,ok,PASS,false,alacritty 0.16.1,8734232,8807459,101.238,64.005,64.801,64.801,63.88,64.479,,32.07,45.483,38.896,44.265,0,10,131.215,122.265,464.32,455.37,,
-linux,foot,ok,PASS,false,foot version: 1.25.0 +pgo +ime +graphemes -assertions,491208,622953,28.617,11.618,11.914,11.914,11.55,11.776,,66.001,70.678,39.313,79.821,0,10,21.777,14.927,273.781,266.931,2532.996,
+linux,witty,ok,PASS,false,Witty 0.0.16,20685600,0,35.854,11.245,12.077,12.077,10.723,11.672,61.129,247.234,224.613,96.65,219.337,0,12.333,24.746,17.289,31.434,23.977,33.148,
+linux,ghostty,ok,PASS,false,Ghostty 1.4.0,29374944,35415090,493.553,265.734,270.978,270.978,255.337,269.03,,107.928,41.924,25.789,44.184,5.666,88.331,255.508,238.726,265.41,248.628,267.68,
+linux,kitty,ok,PASS,false,kitty 0.45.0 created by Kovid Goyal,84432,31224388,605.436,590.331,613.258,613.258,572.266,602.373,,41.35,40.946,26.616,33.271,0,12,191.133,172.345,625.492,606.704,4529.961,
+linux,alacritty,ok,PASS,false,alacritty 0.16.1,8734232,8807459,89.603,53.287,55.004,55.004,51.217,54.311,,50.304,82.729,62.225,78.376,0,10,131.352,122.559,464.5,455.707,,
+linux,foot,ok,PASS,false,foot version: 1.25.0 +pgo +ime +graphemes -assertions,491208,622953,26.715,9.189,9.483,9.483,8.904,9.372,,108.905,124.162,63.982,152.388,0,10,22.145,15.171,274.133,267.159,2533.012,
