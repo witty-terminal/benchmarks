@@ -108,6 +108,8 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 | `rio` | n/a | n/a | n/a |
 | `tmux` | 1,209,016 (1.15 MiB) | 1,276,491 (1.22 MiB) | n/a |
 
+> Note: `kitty` Binary Size reflects its thin Python launcher stub (excluding the Python runtime, frameworks, and bundled libraries), unlike self-contained native executables such as `witty` and `ghostty`.
+
 ### Server / Client Architecture (Separated from Standalone)
 
 | Terminal | Classification | Server Cold Init (ms) | Client First Window (ms) | Client Subsequent p50 (ms) | Daemon RSS (MiB) | Clients RSS (MiB) | Total RSS (MiB) | Marginal/Window RSS (MiB) |
@@ -228,6 +230,8 @@ Generated directly from [`results/latest.json`](results/latest.json) (`schema_ve
 | `st` | n/a | n/a | n/a |
 | `rio` | n/a | n/a | n/a |
 | `tmux` | n/a | n/a | n/a |
+
+> Note: `kitty` Binary Size reflects its thin Python launcher stub (excluding the Python runtime, frameworks, and bundled libraries), unlike self-contained native executables such as `witty` and `ghostty`.
 
 ### Server / Client Architecture (Separated from Standalone)
 
