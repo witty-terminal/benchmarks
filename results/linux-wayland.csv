@@ -1,8 +1,8 @@
 platform,terminal,status,classification,cgroup_throttled,version,binary_bytes,bundle_or_prefix_bytes,startup_cold_p50_ms,startup_warm_p50_ms,startup_warm_p95_ms,startup_warm_p99_ms,startup_warm_ci95_low_ms,startup_warm_ci95_high_ms,first_frame_p50_ms,vt_dense_ascii_mib_s,vt_sgr_color_flood_mib_s,vt_unicode_grapheme_mib_s,vt_alt_screen_tui_mib_s,idle_cpu_pct,idle_wakeups_per_sec,mem_idle_rss_mib,mem_idle_pss_mib,mem_100k_rss_mib,mem_100k_pss_mib,scrollback_1m_rss_mib,scrollback_10m_rss_mib
 linux,footclient,ok,PASS,false,footclient version: 1.25.0 +pgo +ime +graphemes -assertions,31176,622953,,,,,,,,,,,,,,,,,,,
 linux,tmux,ok,PASS,false,tmux 3.6,1209016,1276491,,,,,,,,,,,,,,,,,,,
-linux,witty,ok,PASS,false,Witty 0.0.16,20685600,0,35.854,11.245,12.077,12.077,10.723,11.672,61.129,247.234,224.613,96.65,219.337,0,12.333,24.746,17.289,31.434,23.977,33.148,
-linux,ghostty,ok,PASS,false,Ghostty 1.4.0,29374944,35415090,493.553,265.734,270.978,270.978,255.337,269.03,,107.928,41.924,25.789,44.184,5.666,88.331,255.508,238.726,265.41,248.628,267.68,
-linux,kitty,ok,PASS,false,kitty 0.45.0 created by Kovid Goyal,84432,31224388,605.436,590.331,613.258,613.258,572.266,602.373,,41.35,40.946,26.616,33.271,0,12,191.133,172.345,625.492,606.704,4529.961,
-linux,alacritty,ok,PASS,false,alacritty 0.16.1,8734232,8807459,89.603,53.287,55.004,55.004,51.217,54.311,,50.304,82.729,62.225,78.376,0,10,131.352,122.559,464.5,455.707,,
-linux,foot,ok,PASS,false,foot version: 1.25.0 +pgo +ime +graphemes -assertions,491208,622953,26.715,9.189,9.483,9.483,8.904,9.372,,108.905,124.162,63.982,152.388,0,10,22.145,15.171,274.133,267.159,2533.012,
+linux,witty,ok,PASS,false,Witty 0.0.17,28149080,0,45.309,14.247,14.495,14.495,13.729,14.404,76.373,241.351,224.942,102.041,217.789,0,12.333,31.703,23.646,34.84,26.782,35.949,
+linux,ghostty,ok,PASS,false,Ghostty 1.4.0,29374944,35415090,480.19,271.958,311.668,311.668,268.69,288.482,,88.679,38.909,25.718,82.928,6.333,87.331,252.77,235.916,261.59,244.736,261.445,
+linux,kitty,ok,PASS,false,kitty 0.45.0 created by Kovid Goyal,84432,31224388,644.44,617.517,696.474,696.474,602.179,650.615,,45.523,44.221,26.773,33.634,0,10.333,189.926,171.196,624.305,605.575,4529.887,
+linux,alacritty,ok,PASS,false,alacritty 0.16.1,8734232,8807459,88.473,54.013,55.987,55.987,53.51,54.843,,46.481,81.971,60.372,78.976,0,10,131.273,122.413,464.422,455.562,,
+linux,foot,ok,PASS,false,foot version: 1.25.0 +pgo +ime +graphemes -assertions,491208,622953,22.101,9.355,9.736,9.736,9.251,9.488,,83.132,121.754,63.877,154.794,0,10,22.086,15.127,274.09,267.131,2533.195,
